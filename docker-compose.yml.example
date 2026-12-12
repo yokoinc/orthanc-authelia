@@ -233,6 +233,9 @@ services:
       - AUTH_USERNAME=${AUTH_USERNAME}
       - AUTH_PASSWORD=${AUTH_PASSWORD}
       - REDIS_HOST=redis
+      # Public HTTPS port, for the links the service builds (share redirects).
+      # 443 leaves them unchanged; a local install on another port needs it.
+      - HTTPS_PORT=${HTTPS_PORT:-443}
       # Semantic version shown in the token manager footer. Keep it in sync
       # with the image tag above (1.2.8) on every bump.
       - IMAGE_VERSION=1.2.8

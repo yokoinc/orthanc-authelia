@@ -15,6 +15,9 @@ import re
 import urllib.parse
 import urllib.request
 import urllib.error
+import tempfile
+import shutil
+import zipfile
 from pathlib import Path
 
 import i18n
@@ -456,9 +459,18 @@ def normalize_bearer_token(token_value: str) -> str:
     return token_value[7:] if token_value.startswith("Bearer ") else token_value
 
 def get_base_url(request: Request) -> str:
-    """Get base URL from request headers"""
+    """Get base URL from request headers.
+
+    nginx sends Host without its port ($domaine_effectif), which is right
+    behind Cloudflare on 443. On a local install published on another port
+    (HTTPS_PORT in .env, e.g. 30443) the port is added back, or every redirect
+    goes to 443 and fails.
+    """
     host = request.headers.get("Host", "localhost")
     scheme = "https" if request.headers.get("X-Forwarded-Proto") == "https" else "http"
+    port = os.getenv("HTTPS_PORT", "").strip()
+    if port and port != "443" and ":" not in host:
+        host = f"{host}:{port}"
     return f"{scheme}://{host}"
 
 _PLACEHOLDER_RE = re.compile(r"\{(\w+)\}")
@@ -1343,13 +1355,16 @@ def _volview_url(base_url: str, token: str, cache_bust: int) -> str:
             f"&urls=[{archive}]&_cb={cache_bust}")
 
 
-def _share_study_uid(token: str) -> str | None:
-    """The single StudyInstanceUID a share token covers, or None."""
-    data = get_token(token)
-    if not data or time.time() >= data.get("expires_at", 0):
-        return None
-    uids = _etudes_du_jeton(data)
-    return next(iter(uids)) if len(uids) == 1 else None
+def _serie_du_jeton(donnees: dict):
+    """(SeriesInstanceUID, level) of the single resource a token covers."""
+    ressources = donnees.get("resources", [])
+    if len(ressources) != 1:
+        return None, None
+    r = ressources[0]
+    niveau = (r.get("Level") or r.get("level") or "study").lower()
+    if niveau != "series":
+        return None, niveau
+    return (r.get("DicomUid") or r.get("dicom-uid") or "").strip() or None, niveau
 
 
 @app.get("/share/archive")
@@ -1362,41 +1377,48 @@ def share_archive(request: Request):
     opening, and the count already happened on /share/.
     """
     token = normalize_bearer_token(request.query_params.get("token", "") or "")
-    study_uid = _share_study_uid(token) if token else None
-    if not study_uid:
+    donnees = get_token(token) if token else None
+    if not donnees or time.time() >= donnees.get("expires_at", 0):
         return Response(status_code=403)
 
-    found = _orthanc_post("/tools/lookup", study_uid)
-    orthanc_id = None
-    if isinstance(found, list):
-        for entry in found:
-            if entry.get("Type") == "Study":
-                orthanc_id = entry.get("ID")
-                break
-    if not orthanc_id:
+    # One series per VolView share: the token must name a series. A study-level
+    # share does not say which series to open, and a whole study mixes geometries
+    # that VolView cannot show together -- so it is refused, not guessed.
+    serie_uid, niveau = _serie_du_jeton(donnees)
+    if not serie_uid:
         return Response(status_code=404)
 
+    found = _orthanc_post("/tools/lookup", serie_uid)
+    serie_id = None
+    if isinstance(found, list):
+        for entry in found:
+            if entry.get("Type") == "Series":
+                serie_id = entry.get("ID")
+                break
+    if not serie_id:
+        return Response(status_code=404)
+
+    # Only the series that carry pixels. An SR, KO or PR series has none, and
+    # VolView answers "could not read the input DICOM file" for each of its
+    # objects, which then breaks the viewer. Filtered by series modality, which
+    # is one request per series instead of one per instance.
     try:
-        upstream = urllib.request.urlopen(
-            urllib.request.Request(
-                f"{ORTHANC_API_URL}/studies/{orthanc_id}/archive",
-                headers={"auth-token": ORTHANC_INTERNAL_TOKEN},
-            ),
-            timeout=ORTHANC_API_TIMEOUT,
-        )
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as err:
+        fichier = _archive_serie(serie_id)
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, zipfile.BadZipFile) as err:
         logger.warning("Share archive failed: %s", err)
         return Response(status_code=502)
+    if fichier is None:
+        return Response(status_code=404)
 
     def chunks():
         try:
             while True:
-                block = upstream.read(1024 * 1024)
+                block = fichier.read(1024 * 1024)
                 if not block:
                     break
                 yield block
         finally:
-            upstream.close()
+            fichier.close()
 
     return StreamingResponse(
         chunks(),
@@ -1404,6 +1426,32 @@ def share_archive(request: Request):
         headers={"Content-Disposition": 'attachment; filename="archive.zip"',
                  "Cache-Control": "no-store"},
     )
+
+
+def _archive_serie(serie_orthanc_id: str):
+    """ZIP of one series, from Orthanc's own series archive.
+
+    None when the series is not an imaging series (no pixels to show). The
+    caller reads and closes the returned file.
+    """
+    serie = _orthanc_get(f"/series/{serie_orthanc_id}") or {}
+    modalite = (serie.get("MainDicomTags", {}).get("Modality") or "").upper()
+    if not serie or modalite in _SERIES_SANS_IMAGE:
+        return None
+
+    sortie = tempfile.TemporaryFile()
+    req = urllib.request.Request(
+        f"{ORTHANC_API_URL}/series/{serie_orthanc_id}/archive",
+        headers={"auth-token": ORTHANC_INTERNAL_TOKEN},
+    )
+    with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT * 100) as rep:
+        shutil.copyfileobj(rep, sortie)
+    sortie.seek(0)
+    return sortie
+
+
+# Modalities whose objects carry no image: VolView cannot read them.
+_SERIES_SANS_IMAGE = {"SR", "KO", "PR", "RTSTRUCT", "RTPLAN", "RTDOSE"}
 
 
 @app.get("/share/")
