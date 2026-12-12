@@ -858,9 +858,11 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
     if "admin" in group:
         user_name = TRANSLATIONS["ui"]["administrator"]
         permissions = ["view", "download", "upload", "delete", "modify", "anonymize", "share", "send", "settings", "edit-labels",
-                       # Authorization plugin 0.12.1: jobs panel and audit logs
-                       # are denied (403) without these two.
-                       "view-jobs", "audit-logs"]
+                       # Authorization plugin 0.12.1: the jobs page needs
+                       # view-jobs, and the actions on a job (pause, resume,
+                       # cancel, delete) need admin-permissions. Audit logs
+                       # need audit-logs. Without them, 403.
+                       "view-jobs", "admin-permissions", "audit-logs"]
     elif "doctor" in group:
         user_name = TRANSLATIONS["ui"]["doctor"]
         permissions = ["view", "download", "upload", "share", "send", "edit-labels"]
