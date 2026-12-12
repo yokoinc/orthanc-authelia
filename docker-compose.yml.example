@@ -282,7 +282,7 @@ services:
     # Official Orthanc Team image (replaces jodogne/orthanc-plugins). Pin a specific
     # tag to know exactly which plugin versions ship; see release notes at
     # https://github.com/orthanc-server/orthanc-builder/blob/master/release-notes-docker-images.md
-    image: orthancteam/orthanc:26.6.1
+    image: orthancteam/orthanc:26.11.1
     container_name: orthanc-server
     restart: unless-stopped
     # Probe on /system: this route answers without authentication and requires

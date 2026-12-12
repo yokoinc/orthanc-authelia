@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from fastapi import FastAPI, Request, HTTPException, Depends
-from fastapi.responses import JSONResponse, HTMLResponse, Response
+from fastapi.responses import JSONResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 import secrets
@@ -893,7 +893,9 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
             return JSONResponse(content={
                 "name": "Anonymous",
                 "user-id": None,
-                "authorized-labels": ["*"],
+                # Same as the anonymous profile above: no label scope, so that
+                # an unknown token cannot enumerate studies.
+                "authorized-labels": [],
                 "permissions": ["upload"],
                 "groups": [],
                 "validity": CACHE_VALIDITY_SHARE_TOKEN
@@ -1329,6 +1331,81 @@ async def token_management_interface(request: Request):
     except FileNotFoundError:
         return render_file_not_found_template(TRANSLATIONS["ui"]["interface_not_found"], TRANSLATIONS["ui"]["token_management_interface_not_found"])
 
+def _volview_url(base_url: str, token: str, cache_bust: int) -> str:
+    """Viewer link for a VolView share.
+
+    The archive URL is relative to /volview/index.html, so ../share/archive
+    resolves to /share/archive. The token goes inside urls=[...], percent
+    encoded so that its ? and = do not end the outer query string.
+    """
+    archive = urllib.parse.quote(f"../share/archive?token={token}", safe="")
+    return (f"{base_url}/volview/index.html?names=[archive.zip]"
+            f"&urls=[{archive}]&_cb={cache_bust}")
+
+
+def _share_study_uid(token: str) -> str | None:
+    """The single StudyInstanceUID a share token covers, or None."""
+    data = get_token(token)
+    if not data or time.time() >= data.get("expires_at", 0):
+        return None
+    uids = _etudes_du_jeton(data)
+    return next(iter(uids)) if len(uids) == 1 else None
+
+
+@app.get("/share/archive")
+def share_archive(request: Request):
+    """Zip of the one study a share token covers, for VolView.
+
+    Public like /share/: the token is the authorisation. Scope is fixed by the
+    token itself -- the study is looked up from its StudyInstanceUID and nothing
+    else can be requested. Usage is NOT counted: VolView may fetch this once per
+    opening, and the count already happened on /share/.
+    """
+    token = normalize_bearer_token(request.query_params.get("token", "") or "")
+    study_uid = _share_study_uid(token) if token else None
+    if not study_uid:
+        return Response(status_code=403)
+
+    found = _orthanc_post("/tools/lookup", study_uid)
+    orthanc_id = None
+    if isinstance(found, list):
+        for entry in found:
+            if entry.get("Type") == "Study":
+                orthanc_id = entry.get("ID")
+                break
+    if not orthanc_id:
+        return Response(status_code=404)
+
+    try:
+        upstream = urllib.request.urlopen(
+            urllib.request.Request(
+                f"{ORTHANC_API_URL}/studies/{orthanc_id}/archive",
+                headers={"auth-token": ORTHANC_INTERNAL_TOKEN},
+            ),
+            timeout=ORTHANC_API_TIMEOUT,
+        )
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as err:
+        logger.warning("Share archive failed: %s", err)
+        return Response(status_code=502)
+
+    def chunks():
+        try:
+            while True:
+                block = upstream.read(1024 * 1024)
+                if not block:
+                    break
+                yield block
+        finally:
+            upstream.close()
+
+    return StreamingResponse(
+        chunks(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="archive.zip"',
+                 "Cache-Control": "no-store"},
+    )
+
+
 @app.get("/share/")
 async def share_redirect(request: Request):
     """Validate token and redirect to OHIF or show error"""
@@ -1384,7 +1461,12 @@ async def share_redirect(request: Request):
         # The other fix that was strictly needed to make this work was the
         # Authelia bypass rule ^/volview.*token=.*$ in authelia
         # configuration.yml -- without it the request 302s to the SSO login.
-        viewer_url = f"{base_url}/volview/index.html?StudyInstanceUIDs={study_uid_encoded}&token={token}&_cb={cache_bust}"
+        # VolView does NOT understand StudyInstanceUIDs (that is OHIF's
+        # parameter): it ignored it and opened whatever it had at hand -- the
+        # study next to it in the list. It loads an archive instead, the same
+        # way Orthanc Explorer 2 does, from /share/archive which serves only
+        # the study this token covers (see share_archive).
+        viewer_url = _volview_url(base_url, token, cache_bust)
     else:
         # Default to OHIF for ohif-viewer-publication and unknown types
         viewer_url = f"{base_url}/ohif/viewer?StudyInstanceUIDs={study_uid_encoded}&token={token}&_cb={cache_bust}"

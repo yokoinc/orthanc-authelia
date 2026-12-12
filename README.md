@@ -36,7 +36,7 @@ is unreachable — see [Rescue paths](#rescue-paths).
 
 | Component | Image | Version |
 |-----------|-------|---------|
-| Orthanc PACS | `orthancteam/orthanc` | `26.6.1` |
+| Orthanc PACS | `orthancteam/orthanc` | `26.11.1` |
 | Authelia | `authelia/authelia` | `4.39.20` |
 | Redis | `redis` | `8.0-alpine` |
 | Docker socket proxy | `tecnativa/docker-socket-proxy` | `0.1.2` |

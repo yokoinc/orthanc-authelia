@@ -30,7 +30,7 @@ RUN npm install -g pnpm@11
 # has no use for. `pnpm run build` boils down to `pnpm --filter @ohif/app run
 # build:viewer`: none of that is read.
 WORKDIR /usr/src
-ARG OHIF_VERSION=v3.13.4
+ARG OHIF_VERSION=v3.13.18
 RUN git clone --depth 1 --branch ${OHIF_VERSION} https://github.com/OHIF/Viewers.git app \
     && cd app \
     && rm -rf platform/docs .circleci .github .netlify testdata .git
