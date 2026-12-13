@@ -149,6 +149,21 @@ access_control:
         - "^/api/admin/.*$"
         - "^/auth/tokens.*$"
 
+    # Orthanc metrics: administrators only. Enforced here, in Authelia, and not
+    # in nginx: an `if` on $groups in nginx is evaluated before auth_request has
+    # set that variable, so it refused every user, administrators included.
+    # Anonymous -> 401 (sign-in), signed in but not admin -> 403.
+    - domain: pacs.localhost
+      policy: one_factor
+      subject: "group:admin"
+      resources:
+        - "^/tools/metrics-prometheus$"
+
+    - domain: pacs.localhost
+      policy: deny
+      resources:
+        - "^/tools/metrics-prometheus$"
+
     # Authelia authentication pages - bypass authentication (must be accessible)
     - domain: ${AUTHELIA_DOMAIN}
       policy: bypass                # Allow without authentication

@@ -233,6 +233,10 @@ Assigned per user in the panel. One group per account.
 
 `admin` additionally reaches the token manager and the setup surfaces; those
 routes are denied to everyone else by Authelia itself, not merely hidden.
+The Prometheus metrics endpoint (`/tools/metrics-prometheus`) is reserved to
+`admin` the same way: the rule lives in Authelia's `access_control`, so a
+signed-in `doctor` or `external` gets a 403 and an anonymous visitor is sent
+to the sign-in page.
 
 ## Access points
 
@@ -246,6 +250,7 @@ Default ports `30080` (HTTP) and `30443` (HTTPS).
 | `/volview/` | VolView, 3D volumetric |
 | `/auth/admin` | Administration panel (admin only) |
 | `/auth/tokens/manage` | Share manager (admin only) |
+| `/tools/metrics-prometheus` | Orthanc metrics for Prometheus (admin only) |
 | `/share/?token=…` | A share link — no account needed |
 | `/api-upload/instances` | Programmatic upload (see below) |
 
