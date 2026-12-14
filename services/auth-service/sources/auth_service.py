@@ -1459,6 +1459,111 @@ def _archive_serie(serie_orthanc_id: str):
 _SERIES_SANS_IMAGE = {"SR", "KO", "PR", "RTSTRUCT", "RTPLAN", "RTDOSE"}
 
 
+# Groupes ayant un profil Orthanc. Le plugin reçoit le NOM du groupe dans
+# `auth-token` et en tire le profil : c'est la même lecture que celle que nginx
+# fait pour un utilisateur connecté, donc les mêmes droits.
+_GROUPES_ORTHANC = ("admin", "doctor", "external")
+
+
+def _groupe_de_la_requete(request: Request):
+    """Groupe Orthanc de l'utilisateur, d'après Remote-Groups posé par nginx."""
+    presents = {g.strip() for g in request.headers.get("Remote-Groups", "").split(",")}
+    for groupe in _GROUPES_ORTHANC:
+        if groupe in presents:
+            return groupe
+    return None
+
+
+def _orthanc_json_au_nom_de(path: str, groupe: str):
+    """GET Orthanc avec le profil du groupe de l'utilisateur, JSON décodé."""
+    req = urllib.request.Request(f"{ORTHANC_API_URL}{path}")
+    req.add_header("auth-token", groupe)
+    with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _archive_serie_au_nom_de(serie_id: str, groupe: str, destination):
+    """Copie le zip d'une série, lu avec le profil du groupe, dans destination."""
+    req = urllib.request.Request(f"{ORTHANC_API_URL}/series/{serie_id}/archive")
+    req.add_header("auth-token", groupe)
+    with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT * 100) as resp:
+        shutil.copyfileobj(resp, destination)
+
+
+@app.get("/api/images/studies/{study_id}/archive")
+def images_archive_etude(study_id: str, request: Request):
+    """Zip d'une étude réduit aux séries image, pour le lien VolView connecté.
+
+    Orthanc renvoie toute l'étude, SR compris, et VolView n'en lit aucun. Ici,
+    chaque lecture se fait avec le profil du groupe de l'utilisateur : Orthanc
+    applique donc ses propres droits, et une étude ou une série refusée à
+    l'utilisateur n'entre jamais dans le zip.
+    """
+    groupe = _groupe_de_la_requete(request)
+    if groupe is None:
+        return Response(status_code=403)
+
+    try:
+        etude = _orthanc_json_au_nom_de(f"/studies/{study_id}", groupe)
+    except urllib.error.HTTPError as err:
+        return Response(status_code=err.code if err.code in (403, 404) else 502)
+    except (urllib.error.URLError, OSError, ValueError) as err:
+        logger.warning("Etude %s: lecture Orthanc impossible: %s", study_id, err)
+        return Response(status_code=502)
+
+    sortie = tempfile.TemporaryFile()
+    membres = 0
+    with zipfile.ZipFile(sortie, "w", zipfile.ZIP_STORED) as zip_sortie:
+        for serie_id in etude.get("Series", []):
+            try:
+                serie = _orthanc_json_au_nom_de(f"/series/{serie_id}", groupe)
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+                continue  # série non lisible pour cet utilisateur
+            modalite = (serie.get("MainDicomTags", {}).get("Modality") or "").upper()
+            if modalite in _SERIES_SANS_IMAGE:
+                continue
+
+            tampon = tempfile.TemporaryFile()
+            try:
+                _archive_serie_au_nom_de(serie_id, groupe, tampon)
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+                tampon.close()
+                continue
+            tampon.seek(0)
+            with zipfile.ZipFile(tampon) as zip_serie:
+                for info in zip_serie.infolist():
+                    if info.is_dir():
+                        continue
+                    with zip_serie.open(info) as source, \
+                            zip_sortie.open(f"{serie_id}/{info.filename}", "w") as cible:
+                        shutil.copyfileobj(source, cible)
+                    membres += 1
+            tampon.close()
+
+    if membres == 0:
+        sortie.close()
+        return Response(status_code=404)
+
+    sortie.seek(0)
+
+    def chunks():
+        try:
+            while True:
+                bloc = sortie.read(1024 * 1024)
+                if not bloc:
+                    break
+                yield bloc
+        finally:
+            sortie.close()
+
+    return StreamingResponse(
+        chunks(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="archive.zip"',
+                 "Cache-Control": "no-store"},
+    )
+
+
 @app.get("/share/")
 async def share_redirect(request: Request):
     """Validate token and redirect to OHIF or show error"""
