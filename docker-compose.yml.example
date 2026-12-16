@@ -354,6 +354,13 @@ services:
       orthanc-network:
         ipv4_address: 192.168.80.16
 
+  volview:
+    build: ./services/volview/docker
+    container_name: orthanc-volview
+    restart: unless-stopped
+    networks:
+      - orthanc-network
+
   # =============================================================================
   # REVERSE PROXY & LOAD BALANCER
   # =============================================================================
@@ -399,6 +406,7 @@ services:
       - authelia
       - orthanc
       - ohif
+      - volview
       - auth-service
     networks:
       orthanc-network:
