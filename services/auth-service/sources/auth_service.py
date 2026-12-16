@@ -1511,49 +1511,34 @@ def images_archive_etude(study_id: str, request: Request):
         logger.warning("Etude %s: lecture Orthanc impossible: %s", study_id, err)
         return Response(status_code=502)
 
-    # Une seule série par zip : VolView ne sait pas empiler des séries de
-    # géométries différentes (une étude entière s'affiche noire). On garde la
-    # série image la plus fournie ; à égalité, la plus petite SeriesNumber.
-    candidates = []
-    for serie_id in etude.get("Series", []):
-        try:
-            serie = _orthanc_json_au_nom_de(f"/series/{serie_id}", groupe)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
-            continue  # série non lisible pour cet utilisateur
-        modalite = (serie.get("MainDicomTags", {}).get("Modality") or "").upper()
-        if modalite in _SERIES_SANS_IMAGE:
-            continue
-        numero = serie.get("MainDicomTags", {}).get("SeriesNumber") or "0"
-        try:
-            numero = int(numero)
-        except ValueError:
-            numero = 0
-        candidates.append((-len(serie.get("Instances", [])), numero, serie_id))
-
-    if not candidates:
-        return Response(status_code=404)
-    serie_choisie = min(candidates)[2]
-
     sortie = tempfile.TemporaryFile()
     membres = 0
-    tampon = tempfile.TemporaryFile()
-    try:
-        _archive_serie_au_nom_de(serie_choisie, groupe, tampon)
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
-        tampon.close()
-        sortie.close()
-        return Response(status_code=404)
-    tampon.seek(0)
-    with zipfile.ZipFile(tampon) as zip_serie, \
-            zipfile.ZipFile(sortie, "w", zipfile.ZIP_STORED) as zip_sortie:
-        for info in zip_serie.infolist():
-            if info.is_dir():
+    with zipfile.ZipFile(sortie, "w", zipfile.ZIP_STORED) as zip_sortie:
+        for serie_id in etude.get("Series", []):
+            try:
+                serie = _orthanc_json_au_nom_de(f"/series/{serie_id}", groupe)
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+                continue  # série non lisible pour cet utilisateur
+            modalite = (serie.get("MainDicomTags", {}).get("Modality") or "").upper()
+            if modalite in _SERIES_SANS_IMAGE:
                 continue
-            with zip_serie.open(info) as source, \
-                    zip_sortie.open(info.filename, "w") as cible:
-                shutil.copyfileobj(source, cible)
-            membres += 1
-    tampon.close()
+
+            tampon = tempfile.TemporaryFile()
+            try:
+                _archive_serie_au_nom_de(serie_id, groupe, tampon)
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+                tampon.close()
+                continue
+            tampon.seek(0)
+            with zipfile.ZipFile(tampon) as zip_serie:
+                for info in zip_serie.infolist():
+                    if info.is_dir():
+                        continue
+                    with zip_serie.open(info) as source, \
+                            zip_sortie.open(f"{serie_id}/{info.filename}", "w") as cible:
+                        shutil.copyfileobj(source, cible)
+                    membres += 1
+            tampon.close()
 
     if membres == 0:
         sortie.close()
