@@ -152,7 +152,11 @@ show_config() {
     echo
     echo "Authentication:"
     echo "  Username: ${AUTH_USERNAME:-share-user}"
-    echo "  Password: ${AUTH_PASSWORD:+[SET]} ${AUTH_PASSWORD:-[NOT SET]}"
+    if [[ -n "${AUTH_PASSWORD:-}" ]]; then
+        echo "  Password: [SET]"
+    else
+        echo "  Password: [NOT SET]"
+    fi
     echo
     echo "Redis:"
     echo "  Host: ${REDIS_HOST:-redis}"

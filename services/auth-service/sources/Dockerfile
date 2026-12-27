@@ -33,4 +33,4 @@ EXPOSE 8000
 ENTRYPOINT ["/app/entrypoint.sh"]
 
 # Start FastAPI service with uvicorn in production mode
-CMD ["uvicorn", "auth_service:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "auth_service:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

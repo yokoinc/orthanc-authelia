@@ -584,8 +584,6 @@ async def validate_token(request: Request, username: str = Depends(verify_basic_
     uri = body.get("uri", "")
     
     # Log the validation request
-    logger.debug(f"Token validation request: {body}")
-    logger.debug(f"Token value: {token_value}")
     logger.debug(f"Level: {level}, Method: {method}, URI: {uri}")
     logger.debug(f"Orthanc ID: {orthanc_id}, DICOM UID: {dicom_uid}")
     
@@ -904,9 +902,7 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
         # anonymous profile -- upload allowed, no reading.
         jeton = get_token(group)
         if not jeton or time.time() >= jeton.get("expires_at", 0):
-            logger.warning(
-                "Profile refused: unknown or expired token (%s...)", group[:8]
-            )
+            logger.warning("Profile refused: unknown or expired token")
             return JSONResponse(content={
                 "name": "Anonymous",
                 "user-id": None,
@@ -1176,7 +1172,7 @@ async def revoke_token(token_id: str, request: Request):
     }
     
     # Log to application logs
-    logger.info(f"Token revoked: {token_id} by {remote_user} (type: {token_data.get('token_type')})")
+    logger.info(f"Token revoked by {remote_user} (type: {token_data.get('token_type')})")
     
     # Store audit log in Redis with configurable retention
     audit_key = f"audit:revoke:{token_id}:{int(time.time())}"
@@ -1685,12 +1681,12 @@ def verify_share(request: Request, token: str = ""):
 
     donnees = get_token(token)
     if not donnees:
-        logger.warning("Share refused: unknown token (%s...)", token[:8])
+        logger.warning("Share refused: unknown token")
         return Response(status_code=403)
 
     if time.time() >= donnees.get("expires_at", 0):
         delete_token(token)
-        logger.warning("Share refused: expired token (%s...)", token[:8])
+        logger.warning("Share refused: expired token")
         return Response(status_code=403)
 
     # No ceiling test here. There was one, and it cut off the last authorised
@@ -1722,8 +1718,8 @@ def verify_share(request: Request, token: str = ""):
     uri = request.headers.get("x-original-uri", "")
     if not _partage_couvre_uri(donnees, uri):
         logger.warning(
-            "Share refused: out of scope (%s...) %s",
-            token[:8], urllib.parse.urlparse(uri).path,
+            "Share refused: out of scope, path %s",
+            urllib.parse.urlparse(uri).path,
         )
         return Response(status_code=403)
 
