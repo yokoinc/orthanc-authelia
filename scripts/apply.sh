@@ -171,10 +171,15 @@ done
 # Always, unconditionally. Restarting nginx costs two seconds, forgetting to do
 # it costs a silent authentication outage.
 echo "== Refreshing the addresses seen by nginx =="
+SINCE=$(date +%s)    # what it logged until now is about the previous containers
 docker restart orthanc-nginx >/dev/null
 sleep 6
 
-fi    # --check
+else    # the last minute, or since nginx started if that is more recent
+    SINCE=$(docker ps --filter name=orthanc-nginx --format '{{.Status}}' |
+            sed -n 's/^Up \([0-9]*\) seconds (healthy)$/\1s/p')
+    SINCE=${SINCE:-60s}
+fi
 
 echo "== Verification =="
 docker ps --filter name=orthanc- --format '   {{.Names}} | {{.Status}}'
@@ -247,21 +252,17 @@ else
     ECHECS=$((ECHECS + MANQUANTS))
 fi
 
-echo "   --- nginx errors over the last minute ---"
+echo "   --- nginx errors since it restarted (--check: over the last minute) ---"
 # The pattern only looked for "Connection refused". Yet the outage met on
 # 2026-08-29 -- Authelia refusing to start -- made nginx write "host not found
 # in upstream", which this filter did not see: it showed 0 and announced
 # well-resolved upstreams while the stack was down.
 MOTIFS='Connection refused|host not found in upstream|no live upstreams|upstream timed out|\[emerg\]|\[alert\]'
-# Only since its last start: before, it was talking to other containers.
-DEMARRAGE='^Starting nginx configuration'
-LIGNES=$(docker logs --since 60s orthanc-nginx 2>&1 | grep -E "$DEMARRAGE|$MOTIFS" |
-         awk -v start="$DEMARRAGE" '$0 ~ start { kept = ""; next } { kept = kept $0 "\n" } END { printf "%s", kept }')
-ERREURS=$(printf '%s' "$LIGNES" | grep -c . || true)
+ERREURS=$(docker logs --since "$SINCE" orthanc-nginx 2>&1 | grep -cE "$MOTIFS" || true)
 echo "   $ERREURS"
 if [ "$ERREURS" -gt 0 ]; then
     echo "   ^ unreachable upstream or rejected configuration -- excerpt:"
-    echo "$LIGNES" | tail -3 | sed 's/^/     /'
+    docker logs --since "$SINCE" orthanc-nginx 2>&1 | grep -E "$MOTIFS" | tail -3 | sed 's/^/     /'
     ECHECS=$((ECHECS + 1))
 else
     echo "   (0 = no unreachable upstream, no configuration error)"

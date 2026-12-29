@@ -22,6 +22,7 @@ docker rm "$stopped" >/dev/null
 # A history of its own: GitHub's checkout only brings the last commit.
 github=$(mktemp -d)
 developer=$(mktemp -d)
+output=$(mktemp)
 git init -q --bare -b master "$github"
 git checkout -q --orphan e2e
 git commit -q -m "the version installed"
@@ -51,14 +52,17 @@ in_service e2e-works
 
 echo "--- a version that does not start is taken back"
 publish e2e-stops
-if sh scripts/auto-update.sh; then
+if sh scripts/auto-update.sh > "$output"; then
+    cat "$output"
     echo "auto-update.sh accepted a version that does not start." >&2
     exit 1
 fi
+cat "$output"
+grep -q "which answers" "$output"
 in_service e2e-works
-sh scripts/apply.sh --check
 
 echo "--- and is not tried again the next night"
-sh scripts/auto-update.sh | tee /tmp/e2e-auto-update.log
-grep -q "set aside" /tmp/e2e-auto-update.log
+sh scripts/auto-update.sh > "$output"
+cat "$output"
+grep -q "set aside" "$output"
 in_service e2e-works

@@ -3,7 +3,7 @@
 # Keeps an installation on the version GitHub has tested.
 # =============================================================================
 # For the machine's scheduler (DSM's Task Scheduler, cron), once a night, as
-# the user who owns this directory. README.md, "Automatic updates".
+# the user who owns this directory. docs/EXPLOITATION.md, "Automatic updates".
 #
 # Once a commit of master has passed every test, on the published images, GitHub
 # writes its hash in the branch `tested` (.github/workflows/tests.yml). This

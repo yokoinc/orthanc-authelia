@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -16,6 +17,7 @@ printf 'docker %s\n' "$*" >> "$STUB/log"
 case "$*" in
     "compose version") ;;
     "ps --format {{.Names}}") printf 'orthanc-authelia\northanc-auth-service\northanc-nginx\n' ;;
+    "ps --filter name=orthanc-nginx "*) cat "$STUB/nginx-status" ;;
     "ps --filter "*) echo "   orthanc-nginx | Up" ;;
     "exec orthanc-auth-service python "*)    # starting: answers the third time
         echo >> "$STUB/asked"
@@ -46,6 +48,7 @@ class Apply(unittest.TestCase):
         for name, text in {"docker": DOCKER, "curl": CURL, "sleep": "#!/bin/sh\n"}.items():
             (self.stub / name).write_text(text, encoding="utf-8", newline="\n")
             (self.stub / name).chmod(0o755)
+        (self.stub / "nginx-status").write_text("Up 3 weeks (healthy)\n")
         (self.root / "scripts").mkdir()
         # Its own PATH line would put /usr/local/bin before the stubs.
         script = (REPO / "scripts/apply.sh").read_bytes()
@@ -70,14 +73,23 @@ class Apply(unittest.TestCase):
         self.assertLess(log.index("docker compose up -d --no-deps --no-build auth-service"), asked[0])
         self.assertLess(asked[-1], log.index("docker restart orthanc-nginx"))
 
-    def test_only_the_errors_since_nginx_started_count(self):
-        start = "Starting nginx configuration with environment variables...\n"
-        error = "[error] connect() failed (111: Connection refused) while connecting to upstream\n"
-        (self.stub / "nginx-errors").write_text(error + start + "GET /auth/ 200\n")
-        self.apply("--check")
-        (self.stub / "nginx-errors").write_text(start + error)
-        self.apply("--check", expect=1)
-        (self.stub / "nginx-errors").write_text(error)    # started long ago
+    def test_errors_from_before_the_restart_do_not_count(self):
+        before = int(time.time())
+        log = self.apply("auth-service")
+        since = next(line for line in log if line.startswith("docker logs")).split()[3]
+        self.assertGreaterEqual(int(since), before)
+
+    def test_check_ignores_what_nginx_logged_before_it_started(self):
+        for status, since in [("Up 6 seconds (healthy)", "6s"), ("Up 3 weeks (healthy)", "60s"),
+                              ("Up 3 seconds (health: starting)", "60s"),
+                              ("Restarting (1) 2 seconds ago", "60s")]:
+            (self.stub / "nginx-status").write_text(status + "\n")
+            log = self.apply("--check")
+            asked = [line for line in log if line.startswith("docker logs")][-1]
+            self.assertEqual(asked, f"docker logs --since {since} orthanc-nginx")
+
+    def test_error_logged_by_nginx_is_a_failure(self):
+        (self.stub / "nginx-errors").write_text("[error] connect() failed (111: Connection refused)\n")
         self.apply("--check", expect=1)
 
     def test_auth_service_that_does_not_answer_is_a_failure(self):
