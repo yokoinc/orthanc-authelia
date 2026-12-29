@@ -44,16 +44,15 @@ The LibOrthancAuthorization plugin requires these exact role names to function:
 **Orthanc Operations**:
 - View all patient data
 - Upload new studies
-- Modify study metadata
+- Edit study labels
 - Generate reports
 - **Restrictions**: Cannot delete system data or modify system settings
 
 ### External Role (`external` → `external-role`)
-**Authelia Session**: Limited guest access
+**Authelia Session**: Read-only access
 **Plugin Role Mapping**: `external-role`
 **Orthanc Operations**:
-- Read-only access to assigned studies
-- Basic viewing operations
+- View and download every study (to show someone a single one, use a share link)
 - **Restrictions**: Cannot upload, delete, or modify any data
 
 ## How the Permission System Works

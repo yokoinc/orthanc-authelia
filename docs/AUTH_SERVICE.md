@@ -83,12 +83,12 @@ GET /share/?token=xyz                 # Token-based study access
 
 ### Doctor Role
 - Medical data access
-- Study upload and modification
+- Study viewing, download and upload
 - No token creation
 
 ### External Role
-- Read-only access to assigned studies
-- Limited to specific resources
+- Views and downloads every study, changes nothing
+- To show someone a single study, use a share link rather than an account
 
 ### Token Access
 - Read-only access only

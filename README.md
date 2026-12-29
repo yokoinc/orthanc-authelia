@@ -231,6 +231,9 @@ Assigned per user in the panel. One group per account.
 | `doctor` | yes | yes | yes | no |
 | `external` | yes | no | no | no |
 
+`external` sees every study, like the other groups. To show someone a single
+study, send them a share link rather than create an account.
+
 `admin` additionally reaches the token manager and the setup surfaces; those
 routes are denied to everyone else by Authelia itself, not merely hidden.
 The Prometheus metrics endpoint (`/tools/metrics-prometheus`) is reserved to
@@ -303,6 +306,28 @@ docker build -t your-registry/orthanc-ohif:VERSION services/ohif/docker   # ~15 
 ```
 
 then point `docker-compose.yml` at your registry.
+
+## Updating
+
+`docker-compose.yml` is your own copy, which git never touches: the image
+versions in it are changed by hand.
+
+```bash
+git pull --ff-only
+# In docker-compose.yml, take the auth-service image tag and IMAGE_VERSION
+# from docker-compose.yml.example, then:
+docker compose pull auth-service
+sh scripts/apply.sh auth-service
+```
+
+Name the services whose tag changed, as here: `docker compose pull` alone also
+fetches newer PostgreSQL and Redis builds, and restarts the database on them.
+
+1.2.10 needs both halves: the nginx files, which come with git, and the
+auth-service image. It also compares group names whole. If your administrators
+are in a group that is not called exactly `admin`, first set `ADMIN_GROUP` to
+its name on auth-service; the two other groups must be called exactly `doctor`
+and `external`.
 
 ## Tests
 

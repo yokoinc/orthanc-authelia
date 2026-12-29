@@ -101,13 +101,14 @@ Must **exactly match** `AUTH_USERNAME` and `AUTH_PASSWORD` from `.env`:
 
 ```json
 "Authorization": {
-  "WebServiceUrl": "http://auth-service:8080/orthanc/access",
   "WebServiceUsername": "share-user",
-  "WebServicePassword": "your-secure-password",
-  "TokenHttpHeaders": ["token"],
-  "TokenGetArguments": ["token"]
+  "WebServicePassword": "your-secure-password"
 }
 ```
+
+Leave the rest of that section as it is in `orthanc.json.example`,
+`TokenHttpHeaders` in particular: auth-service takes the group of a signed-in
+user from `Remote-User`, and nginx has to set every header listed there.
 
 ⚠️ **Critical Synchronization**: If these credentials don't match `.env`, Orthanc authorization will fail.
 
