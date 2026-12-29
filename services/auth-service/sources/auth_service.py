@@ -458,18 +458,32 @@ def normalize_bearer_token(token_value: str) -> str:
     """Remove Bearer prefix if present"""
     return token_value[7:] if token_value.startswith("Bearer ") else token_value
 
+def _public_port():
+    """Port written in PUBLIC_URL (.env), None when it is 443 or unknown.
+
+    Not HTTPS_PORT, which 1.2.9 used: that is the port this machine publishes.
+    Behind a tunnel the visitor comes in on 443 while the machine keeps 30443,
+    and every share link pointed at a port nobody could reach (found on
+    2026-12-28).
+    """
+    try:
+        port = urllib.parse.urlsplit(admin_module._read_env_var("PUBLIC_URL")).port
+    except Exception:  # noqa: BLE001 - admin_module absent, .env unreadable, port not a number
+        return None
+    return None if port == 443 else port
+
 def get_base_url(request: Request) -> str:
     """Get base URL from request headers.
 
-    nginx sends Host without its port ($domaine_effectif), which is right
-    behind Cloudflare on 443. On a local install published on another port
-    (HTTPS_PORT in .env, e.g. 30443) the port is added back, or every redirect
-    goes to 443 and fails.
+    nginx sends Host without its port ($domaine_effectif). The port of the
+    public address, if it has one, is added back: on a local install
+    (https://pacs.localhost:30443) every redirect would otherwise go to 443
+    and fail.
     """
     host = request.headers.get("Host", "localhost")
     scheme = "https" if request.headers.get("X-Forwarded-Proto") == "https" else "http"
-    port = os.getenv("HTTPS_PORT", "").strip()
-    if port and port != "443" and ":" not in host:
+    port = _public_port()
+    if port and ":" not in host:
         host = f"{host}:{port}"
     return f"{scheme}://{host}"
 

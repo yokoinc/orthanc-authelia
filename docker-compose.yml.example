@@ -161,7 +161,7 @@ services:
   # =============================================================================
   
   auth-service:
-    image: ghcr.io/yokoinc/orthanc-auth-service:1.2.9
+    image: ghcr.io/yokoinc/orthanc-auth-service:1.2.10
     container_name: orthanc-auth-service
     restart: unless-stopped
     # /health already exists in the service; without a probe, nobody checked
@@ -200,6 +200,9 @@ services:
       #
       # This line used to sit under `environment:`: syntactically valid, hence
       # silent, and the mount never happened.
+      #
+      # Share links read PUBLIC_URL there too, for the port of the public
+      # address when it has one.
       - ./.env:/host/env/.env:rw
     environment:
       # Authelia group that opens the panel. Must match the `subject:
@@ -233,12 +236,9 @@ services:
       - AUTH_USERNAME=${AUTH_USERNAME}
       - AUTH_PASSWORD=${AUTH_PASSWORD}
       - REDIS_HOST=redis
-      # Public HTTPS port, for the links the service builds (share redirects).
-      # 443 leaves them unchanged; a local install on another port needs it.
-      - HTTPS_PORT=${HTTPS_PORT:-443}
       # Semantic version shown in the token manager footer. Keep it in sync
-      # with the image tag above (1.2.9) on every bump.
-      - IMAGE_VERSION=1.2.9
+      # with the image tag above (1.2.10) on every bump.
+      - IMAGE_VERSION=1.2.10
       # Optional overrides (uncomment in .env if needed)
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - DEFAULT_TOKEN_MAX_USES=${DEFAULT_TOKEN_MAX_USES:-50}
