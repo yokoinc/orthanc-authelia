@@ -313,22 +313,24 @@ then point `docker-compose.yml` at your registry.
 
 `scripts/auto-update.sh` brings an installation to the last version that passed
 every test on GitHub: files, image versions, restart, checks. If something no
-longer answers, it goes back to the version that was running. Run it once a
-night, as the user who owns the directory. With cron:
+longer answers, it goes back to the version that was running.
+
+Update once by hand first (below), then run it once a night, as the user who
+owns the directory. On a Synology, with the Task Scheduler:
+[docs/EXPLOITATION.md](docs/EXPLOITATION.md). With cron, which mails what is
+printed, so only when something needs you:
 
 ```
-0 1 * * * /path/to/orthanc-authelia/scripts/auto-update.sh
+0 1 * * * out=$(/path/to/orthanc-authelia/scripts/auto-update.sh 2>&1) || echo "$out"
 ```
-
-On a Synology, with the Task Scheduler:
-[docs/EXPLOITATION.md](docs/EXPLOITATION.md). `scripts/auto-update.sh --check`
-says what it would do and changes nothing.
 
 It leaves the rest to you, and says why: a new version of Orthanc, Authelia or
-the database, VolView, a change in your configuration files.
+the database, VolView, a change in your configuration files. Every run leaves a
+line in `data/auto-update/history`, and `scripts/auto-update.sh --check` says
+what the next one would do.
 
-Whoever can push to this repository can then run code on your machine. If you
-would rather not depend on it, schedule the script on a clone of your own fork.
+Whoever can push to this repository can then run code on your machine: do not
+schedule it if you would rather read each version first.
 
 ### By hand
 
@@ -345,6 +347,8 @@ sh scripts/apply.sh auth-service
 
 Name the services whose tag changed, as here: `docker compose pull` alone also
 fetches newer PostgreSQL and Redis builds, and restarts the database on them.
+VolView's image is built on your machine: when `services/volview` changed,
+`docker compose build volview`, then `sh scripts/apply.sh volview`.
 
 1.2.10 needs both halves: the nginx files, which come with git, and the
 auth-service image. It also compares group names whole. If your administrators

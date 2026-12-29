@@ -88,22 +88,28 @@ plan() {
             block "$f changed, this installation's own copy may need it too:
       git diff $(short "$FROM") $(short "$TO") -- $f"
     done
-    for_a_person=$(git log --format=%B "$FROM..$TO" | sed -n 's/^Update-By-Hand: *//p')
+    for_a_person=$(git log --format=%B%n "$FROM..$TO" | sed -n '/^[Uu]pdate-[Bb]y-[Hh]and:/,/^$/p')
     [ -z "$for_a_person" ] || block "$for_a_person"
-    ! changed services/volview || block "VolView changed: its image has to be rebuilt here."
+    ! changed services/volview ||
+        block "VolView changed: its image is built here (docker compose build volview)."
 
+    services=$(docker compose config --services 2>/dev/null </dev/null)
     for new in $(ours "$TO"); do
         name=${new%:*}
+        service=${name##*/orthanc-}
         old=$(ours "$FROM" | grep "^$name:" | head -n 1)
         now=$(say "$IMAGES" | grep "^$name:" | head -n 1)
-        [ -n "$now" ] && [ "$new" != "$old" ] || continue
-        if [ "$now" != "$old" ] && [ "$now" != "$new" ]; then
-            block "${name##*/} is at ${now##*:} here, ${old##*:} was expected."
+        if [ -z "$now" ]; then
+            ! say "$services" | grep -qx "$service" || block "$service does not run the published image here."
+        elif [ "$now" != "$old" ] && [ "$now" != "$new" ]; then
+            block "$service is at ${now##*:} here, ${old##*:} was expected."
+        elif [ "$new" = "$old" ]; then
+            continue
         elif ! written "$now"; then
-            block "the version of ${name##*/} is not written in docker-compose.yml."
+            block "the version of $service is not written in docker-compose.yml."
         else
             MOVES="$MOVES $old>$new"
-            restart "${name##*/orthanc-}"
+            restart "$service"
         fi
     done
     ! changed services/nginx/nginx.ssl.conf services/nginx/conf.d || restart nginx
@@ -120,7 +126,7 @@ pin() { # old image, new image
             BEGIN { oldv = old; sub(/^.*:/, "", oldv); newv = new; sub(/^.*:/, "", newv) }
             /^[ \t]*image:/ { ref = $2; gsub(/["\047]/, "", ref); if (ref == old) put(old, new) }
             old ~ /auth-service:/ && /IMAGE_VERSION/ {
-                v = $0; sub(/^.*IMAGE_VERSION[ \t]*[=:]/, "", v); gsub(/["\047 \t]/, "", v)
+                v = $0; sub(/^.*IMAGE_VERSION[ \t]*[=:]/, "", v); sub(/[ \t]#.*/, "", v); gsub(/["\047 \t]/, "", v)
                 if (v == oldv) put(oldv, newv)
             }
             { print }' "$f" > "$STATE/pinned" && cat "$STATE/pinned" > "$f" || return 1
@@ -177,7 +183,7 @@ main() {
         fi
         if command -v flock >/dev/null 2>&1; then
             exec 9> "$STATE/lock"
-            flock -n 9 || { say "Already running."; exit 0; }
+            flock -n 9 || finish 1 "NOT UPDATED: another run is not over yet."
         fi
     fi
 
@@ -190,21 +196,19 @@ main() {
 
     # A run that a power cut or a restart interrupted is finished first, unless
     # someone has been here since.
-    PHASE=''
+    RESUME='' PHASE=''
     if [ -f "$STATE/installing" ]; then
         read -r FROM TO PHASE < "$STATE/installing"
-        here=$(git rev-parse HEAD)
-        if [ "$here" != "$FROM" ] && [ "$here" != "$TO" ]; then
-            [ -n "$CHECK" ] || forget
-        elif [ -n "$CHECK" ]; then
-            finish 0 "An update was interrupted: the next run finishes it."
-        else
-            say "The previous run was interrupted: finishing it."
-            docker compose config -q </dev/null 2>/dev/null || restore
-        fi
+        case $(git rev-parse HEAD) in
+            "$FROM" | "$TO") RESUME=yes ;;
+            *) [ -n "$CHECK" ] || forget ;;
+        esac
     fi
-
-    if [ -n "$CHECK" ] || [ ! -f "$STATE/installing" ]; then
+    if [ -n "$RESUME" ]; then
+        [ -z "$CHECK" ] || finish 0 "An update was interrupted: the next run finishes it."
+        say "The previous run was interrupted: finishing it."
+        docker compose config -q </dev/null 2>/dev/null || restore
+    else
         FROM=$(git rev-parse HEAD)
         timeout 120 git fetch -q origin +refs/heads/master:refs/remotes/origin/master \
             +refs/heads/tested:refs/remotes/origin/tested </dev/null ||
@@ -213,13 +217,9 @@ main() {
         git merge-base --is-ancestor "$TO" origin/master ||
             finish 1 "NOT UPDATED: the version marked as tested is not on GitHub's master branch."
         if git merge-base --is-ancestor "$TO" "$FROM"; then
-            finish 0 "Up to date ($(short "$FROM"))."
-        fi
-        git merge-base --is-ancestor "$FROM" "$TO" ||
+            TO=$FROM    # nothing new, but are the images those of this version?
+        elif ! git merge-base --is-ancestor "$FROM" "$TO"; then
             finish 1 "NOT UPDATED: this copy has commits that the tested version does not have."
-        if [ -z "$CHECK" ] && [ "$(head -n 1 "$STATE/skipped" 2>/dev/null)" = "$TO" ]; then
-            tail -n +2 "$STATE/skipped"
-            finish 0 "Still on $(short "$FROM"): $(short "$TO") is set aside."
         fi
     fi
 
@@ -227,16 +227,34 @@ main() {
     [ -n "$IMAGES" ] || finish 1 "NOT UPDATED: docker compose refuses the configuration (docker compose config -q)."
     plan
 
-    say "== $(short "$FROM") -> $(short "$TO") =="
-    git --no-pager log --format='  %s' "$FROM..$TO"
-    if [ -n "$BLOCKERS" ]; then
-        printf 'To be installed by hand:\n%s' "$BLOCKERS"
-        [ -n "$CHECK" ] || printf '%s\nTo be installed by hand:\n%s' "$TO" "$BLOCKERS" > "$STATE/skipped"
-        finish 1 "NOT UPDATED: $(short "$TO") has to be installed by hand."
-    fi
-    if [ -n "$CHECK" ]; then
-        say "Would restart:${SERVICES:- nothing}"
-        exit 0
+    if [ -z "$RESUME" ]; then
+        if [ "$FROM" != "$TO" ]; then
+            say "== $(short "$FROM") -> $(short "$TO") =="
+            git --no-pager log --format='  %s' "$FROM..$TO"
+        elif [ -z "$BLOCKERS" ]; then
+            finish 0 "Up to date ($(short "$TO"))."
+        fi
+        # `skipped`: that version, then why. The same reason is reported once.
+        skipped=$(cat "$STATE/skipped" 2>/dev/null)
+        if [ -n "$BLOCKERS" ]; then
+            why="$TO
+To be installed by hand:
+${BLOCKERS%?}"
+            say "$why" | tail -n +2
+            [ "$why" != "$skipped" ] || finish 0 "Nothing done: $(short "$TO") is set aside."
+            [ -n "$CHECK" ] || say "$why" > "$STATE/skipped"
+            finish 1 "NOT UPDATED: $(short "$TO") has to be installed by hand."
+        fi
+        case $skipped in
+            "$TO
+It did not work"*)
+                say "$skipped" | tail -n +2
+                finish 0 "Nothing done: $(short "$TO") is set aside." ;;
+        esac
+        if [ -n "$CHECK" ]; then
+            say "Would restart:${SERVICES:- nothing}"
+            exit 0
+        fi
     fi
 
     for m in $MOVES; do
@@ -245,7 +263,7 @@ main() {
             finish 1 "NOT UPDATED: ${m#*>} cannot be downloaded."
     done
 
-    if [ ! -f "$STATE/installing" ]; then
+    if [ -z "$RESUME" ]; then
         # A problem that was there before must not be blamed on the new version.
         if [ -n "$SERVICES" ] && ! sh scripts/apply.sh --check > "$STATE/checks" 2>&1 </dev/null; then
             cat "$STATE/checks"
@@ -254,7 +272,8 @@ main() {
         forget
         (umask 077; mkdir "$STATE/before") || finish 1 "NOT UPDATED: cannot write in $STATE."
         for f in docker-compose.yml docker-compose.override.yml; do
-            [ ! -f "$f" ] || cat "$f" > "$STATE/before/$f" || finish 1 "NOT UPDATED: cannot copy $f."
+            [ ! -f "$f" ] || { [ -w "$f" ] && cat "$f" > "$STATE/before/$f"; } ||
+                finish 1 "NOT UPDATED: $(id -un) cannot write $f."
         done
         say "$FROM $TO" > "$STATE/installing"
     fi

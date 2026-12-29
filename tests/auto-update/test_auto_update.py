@@ -21,7 +21,8 @@ NGINX = "ghcr.io/yokoinc/orthanc-nginx"
 # What the script looks at in a version. scripts/apply.sh is replaced by a stub.
 FILES = [
     ".gitattributes", ".gitignore", ".env.example", "README.md",
-    "docker-compose.yml.example", "orthanc.json.example", "scripts/auto-update.sh",
+    "docker-compose.yml.example", "orthanc.json.example",
+    "authelia-configuration.yml.example", "scripts/auto-update.sh",
     ".github/mark-tested.sh", "services/nginx/nginx.ssl.conf",
     "services/nginx/conf.d/proxy_headers.conf", "services/nginx/conf.d/remove_csp.conf",
     "services/ohif/config/app-config.js", "services/volview/docker/Dockerfile",
@@ -33,12 +34,14 @@ case "${1:-} ${2:-}" in
     "ps -q") [ ! -e "$STUB/docker-is-down" ] ;;
     "compose config")
         ! grep -qs NOT-YAML docker-compose.yml || exit 1
-        [ "$3" = --images ] || exit 0
         # As compose does: the override wins, service by service.
-        cat docker-compose.yml docker-compose.override.yml "$STUB/one-more.yml" 2>/dev/null | awk '
-            /^  [a-z-]+:/ { service = $1 }
+        cat docker-compose.yml docker-compose.override.yml "$STUB/one-more.yml" 2>/dev/null | awk -v ask="$3" '
+            /^  [a-z-]+:/ { service = $1; sub(/:/, "", service) }
             /^    image:/ { gsub(/"/, "", $2); image[service] = $2 }
-            END { for (s in image) print image[s] }' ;;
+            END {
+                if (ask == "--images") for (s in image) print image[s]
+                if (ask == "--services") for (s in image) print s
+            }' ;;
     "compose up") ;;
     "image inspect") grep -qxF "$3" "$STUB/here" ;;
     "pull -q") grep -qxF "$3" "$STUB/published" && echo "$3" >> "$STUB/here" ;;
@@ -52,6 +55,7 @@ cd "$(dirname "$0")/.."
 printf 'apply %s\n' "$*" >> "$STUB/log"
 [ ! -e "$STUB/stack-is-down" ] || exit 1
 [ "$1" != --check ] || exit 0
+[ ! -e "$STUB/no-version-works" ] || exit 1
 [ ! -e "$STUB/power-cut" ] || { rm "$STUB/power-cut"; kill -9 $PPID; exit 1; }
 ! grep -q DOES-NOT-WORK services/nginx/nginx.ssl.conf
 """
@@ -105,6 +109,10 @@ class AutoUpdate(unittest.TestCase):
     @staticmethod
     def write(path, text):
         path.write_text(text, encoding="utf-8", newline="\n")
+
+    def write_in(self, name, text):
+        (self.developer / name).parent.mkdir(parents=True, exist_ok=True)
+        self.write(self.developer / name, text)
 
     def git(self, *args, cwd=None):
         return run("git", *map(str, args), cwd=cwd or self.developer, env=self.env).stdout.strip()
@@ -181,6 +189,27 @@ class AutoUpdate(unittest.TestCase):
         self.assertEqual(self.mark(second), newer)
         self.assertEqual(self.mark(first), newer)
 
+    def test_code_that_is_in_no_published_image(self):
+        for image, code, elsewhere in [
+                ("auth-service", "services/auth-service/sources/auth_service.py",
+                 "services/auth-service/sources/tests/test_api.py"),
+                ("nginx", "services/nginx/docker-entrypoint.sh", "services/nginx/conf.d/new.conf"),
+                ("ohif", "services/ohif/docker/entrypoint.sh", "services/ohif/config/new.js")]:
+            with self.subTest(image):
+                # Mounted, or used by the tests: not in the image.
+                self.write_in(elsewhere, "# x\n")
+                before = self.commit(f"{image}: not in the image")
+                self.assertEqual(self.git("show", "tested:commit", cwd=self.github), before)
+                self.write_in(code, "# x\n")
+                _, runner = self.push_and_check_out(f"{image}: new code")
+                done = run(SH, ".github/mark-tested.sh", cwd=runner, env=self.env, check=False)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn(f"::error::New code in {image}", done.stdout)
+                self.assertEqual(self.git("show", "tested:commit", cwd=self.github), before)
+                self.edit("docker-compose.yml.example", f"orthanc-{image}:", f"orthanc-{image}:9-")
+                commit = self.commit(f"{image}: new version")
+                self.assertEqual(self.git("show", "tested:commit", cwd=self.github), commit)
+
     def test_commit_taken_off_master(self):
         kept, first = self.push_and_check_out("kept")
         self.assertEqual(self.mark(first), kept)
@@ -230,7 +259,7 @@ class AutoUpdate(unittest.TestCase):
         text = ("services:\n  auth-service:\n"
                 "    # image: {i}:{v} was tried here\n"
                 "    image: \"{i}:{v}\"   # published\n"
-                "    environment:\n      IMAGE_VERSION: \"{v}\"\n      OTHER: \"{v}\"\n")
+                "    environment:\n      IMAGE_VERSION: \"{v}\"  # shown in the panel\n      OTHER: \"{v}\"\n")
         self.write(override, text.format(i=AUTH, v=self.auth))
         self.bump("9.0.0")
         self.commit("auth-service 9.0.0")
@@ -280,7 +309,7 @@ class AutoUpdate(unittest.TestCase):
         self.bump("9.0.0")
         self.commit("auth-service 9.0.0")
         out, log = self.update("--check")
-        self.assertIn("auth-service", out)
+        self.assertIn("Would restart: auth-service", out)
         self.assertUntouched(log, before)
         self.assertFalse((self.here / "data/auto-update").exists())
         self.assertFalse([line for line in log if "pull" in line])
@@ -295,9 +324,12 @@ class AutoUpdate(unittest.TestCase):
         out, log = self.update(expect=1)
         self.assertIn(reason, out)
         self.assertUntouched(log, before)
-        out, log = self.update()
-        self.assertIn(reason, out)
-        self.assertUntouched(log, before)
+        for args in [], ["--check"]:
+            out, log = self.update(*args)
+            self.assertIn(reason, out)
+            self.assertIn("set aside", out)
+            self.assertUntouched(log, before)
+            self.assertEqual([line for line in log if "pull" in line], [])
 
     def test_version_not_tested(self):
         before = self.compose.read_bytes()
@@ -317,12 +349,22 @@ class AutoUpdate(unittest.TestCase):
         self.commit("docs")
         self.assertLeftToAPerson(".env.example")
 
-    def test_another_version_of_orthanc(self):
-        text = (self.developer / "docker-compose.yml.example").read_text(encoding="utf-8")
-        line = next(l for l in text.splitlines() if l.startswith("    image: orthancteam/orthanc"))
-        self.edit("docker-compose.yml.example", line, line + "-next")
-        self.commit("orthanc")
-        self.assertLeftToAPerson("docker-compose.yml.example")
+    def test_setting_changed_in_another_template(self):
+        for name, setting in [("orthanc.json.example", '"Name"'),
+                              ("authelia-configuration.yml.example", "\ntheme:")]:
+            with self.subTest(name):
+                self.edit(name, setting, setting.replace('"Name"', '"New": 1, "Name"')
+                                                .replace("\ntheme:", "\nnew: 1\ntheme:"))
+                self.commit(f"a new setting in {name}")
+                self.assertLeftToAPerson(name)
+
+    def test_another_version_of_what_it_does_not_build(self):
+        for image in "orthancteam/orthanc", "authelia/authelia", "postgres", "redis":
+            with self.subTest(image):
+                self.edit("docker-compose.yml.example", f"image: {image}:", f"image: {image}:next-")
+                self.commit(image)
+                self.assertLeftToAPerson("docker-compose.yml.example")
+                self.edit("docker-compose.yml.example", f"image: {image}:next-", f"image: {image}:")
 
     def test_image_of_a_service_this_installation_does_not_run(self):
         """PostgreSQL runs elsewhere here: its version in the example says nothing."""
@@ -341,8 +383,15 @@ class AutoUpdate(unittest.TestCase):
 
     def test_commit_that_asks_for_a_person(self):
         self.bump("9.0.0")
-        self.commit("auth-service 9.0.0\n\nUpdate-By-Hand: name the administrators' group first")
+        self.commit("auth-service 9.0.0\n\nUpdate-By-Hand: name the administrators' group first", tested=False)
+        self.edit("README.md", "## Backups", "## Backups\n")
+        self.commit("docs")
         self.assertLeftToAPerson("name the administrators' group first")
+
+    def test_instructions_below_the_line(self):
+        self.edit("README.md", "## Backups", "## Backups\n")
+        self.commit("docs\n\nUpdate-by-hand:\n- name the group\n- restart Authelia\n\nCo-Authored-By: x")
+        self.assertLeftToAPerson("- name the group\n- restart Authelia\n")
 
     def test_volview(self):
         self.edit("services/volview/docker/Dockerfile", "FROM ", "# x\nFROM ")
@@ -355,6 +404,48 @@ class AutoUpdate(unittest.TestCase):
         self.bump("9.0.0")
         self.commit("auth-service 9.0.0")
         self.assertLeftToAPerson("mine")
+
+    def test_installation_already_behind(self):
+        """The files came with git, the image was never changed by hand."""
+        self.write(self.compose, self.compose.read_text(encoding="utf-8")
+                   .replace(f"{AUTH}:{self.auth}", f"{AUTH}:1.0.0"))
+        self.edit("services/nginx/nginx.ssl.conf", "upstream orthanc {", "# x\n    upstream orthanc {")
+        # Nothing new on GitHub, and still not up to date.
+        self.assertLeftToAPerson(f"auth-service is at 1.0.0 here, {self.auth} was expected")
+        self.commit("nginx: a comment")
+        self.assertLeftToAPerson(f"auth-service is at 1.0.0 here, {self.auth} was expected")
+
+    def test_installed_by_hand(self):
+        self.bump("9.0.0")
+        commit = self.commit("auth-service 9.0.0\n\nUpdate-By-Hand: name the group first")
+        self.assertLeftToAPerson("name the group first")
+        # Half of it, then the other half.
+        self.git("pull", "-q", "--ff-only", "origin", "master", cwd=self.here)
+        out, _ = self.update(expect=1)
+        self.assertIn(f"auth-service is at {self.auth} here, 9.0.0 was expected", out)
+        self.update("--check")
+        self.write(self.compose, (self.here / "docker-compose.yml.example").read_text(encoding="utf-8"))
+        for args in ["--check"], []:
+            out, log = self.update(*args)
+            self.assertIn(f"Up to date ({commit[:7]})", out)
+            self.assertEqual(self.applied(log), [])
+
+    def test_image_from_elsewhere(self):
+        self.write(self.compose, self.compose.read_text(encoding="utf-8")
+                   .replace(f"image: {AUTH}:", "image: registry.example.org/orthanc-auth-service:"))
+        self.edit("services/nginx/nginx.ssl.conf", "upstream orthanc {", "# x\n    upstream orthanc {")
+        self.commit("nginx: a comment")
+        self.assertLeftToAPerson("auth-service does not run the published image here")
+
+    def test_service_that_does_not_run_here(self):
+        text = self.compose.read_text(encoding="utf-8")
+        start = text.index("\n  ohif:\n")
+        self.write(self.compose, text[:start] + text[text.index("\n  volview:\n"):])
+        self.edit("docker-compose.yml.example", "orthanc-ohif:", "orthanc-ohif:9-")
+        commit = self.commit("ohif")
+        _, log = self.update()
+        self.assertInstalled(commit)
+        self.assertEqual(self.applied(log), [])
 
     def test_refuses_an_unusual_copy(self):
         self.bump("9.0.0")
@@ -375,10 +466,35 @@ class AutoUpdate(unittest.TestCase):
         _, log = self.update(expect=1)
         self.assertUntouched(log, before)
 
+    @unittest.skipUnless(shutil.which("flock"), "no flock here")
+    def test_one_run_at_a_time(self):
+        before = self.compose.read_bytes()
+        self.bump("9.0.0")
+        self.commit("auth-service 9.0.0")
+        (self.here / "data/auto-update").mkdir(parents=True)
+        other = subprocess.Popen(["flock", "data/auto-update/lock", "sleep", "60"], cwd=self.here)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        while subprocess.run(["flock", "-n", "data/auto-update/lock", "true"], cwd=self.here).returncode == 0:
+            pass
+        out, log = self.update(expect=1)
+        self.assertIn("another run", out)
+        self.assertUntouched(log, before)
+
     def test_github_does_not_answer(self):
         before = self.compose.read_bytes()
         self.github.rename(self.root / "elsewhere.git")
         _, log = self.update(expect=1)
+        self.assertUntouched(log, before)
+
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 0)() == 0, "root writes everywhere")
+    def test_compose_file_that_cannot_be_written(self):
+        before = self.compose.read_bytes()
+        self.bump("9.0.0")
+        self.commit("auth-service 9.0.0")
+        self.compose.chmod(0o400)
+        out, log = self.update(expect=1)
+        self.assertIn("cannot write docker-compose.yml", out)
         self.assertUntouched(log, before)
 
     def test_image_that_cannot_be_downloaded(self):
@@ -423,6 +539,22 @@ class AutoUpdate(unittest.TestCase):
         self.update()
         self.assertInstalled(commit, f"{AUTH}:9.0.1")
         self.assertFalse((self.here / "data/auto-update/skipped").exists())
+
+    def test_neither_version_answers(self):
+        before = self.compose.read_bytes()
+        self.bump("9.0.0")
+        self.commit("auth-service 9.0.0")
+        (self.stub / "no-version-works").touch()
+        for _ in range(2):    # until someone comes, every night
+            out, log = self.update(expect=1)
+            self.assertIn("WARNING", out)
+            self.assertEqual(self.head(self.here), self.installed)
+            self.assertEqual(self.compose.read_bytes(), before)
+        (self.stub / "no-version-works").unlink()
+        out, log = self.update(expect=1)
+        self.assertIn("Back on", out)
+        self.assertInstalled(self.installed)
+        self.assertEqual(self.applied(log), ["apply auth-service"])
 
     def test_going_back_drops_what_the_version_added(self):
         self.write(self.developer / "services/nginx/conf.d/new.conf", "# x\n")

@@ -9,6 +9,23 @@ set -eu
 
 on_master() { git merge-base --is-ancestor "$1" origin/master; }
 
+version() { # commit, image
+    git show "$1:docker-compose.yml.example" |
+        grep -o "ghcr\.io/yokoinc/orthanc-$2:[^[:space:]]*" | head -n 1
+}
+
+# A version is built once. Code that changes under the same version is in no
+# published image, and nginx's files, which come with git, may need it.
+published() { # image, the files it is built from
+    image=$1
+    shift
+    if [ "$(version "$marked" "$image")" = "$(version HEAD "$image")" ] &&
+        ! git diff --quiet "$marked" HEAD -- "$@"; then
+        echo "::error::New code in $image, under a version already published: give it a new one in docker-compose.yml.example."
+        exit 1
+    fi
+}
+
 # As they are now: another run may have ended, or master may have been rewritten
 # while the tests were running.
 git fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
@@ -22,6 +39,11 @@ if previous=$(git rev-parse -q --verify refs/remotes/origin/tested); then
         echo "This commit, or a later one, is already marked."
         exit 0
     fi
+    code=services/auth-service/sources
+    published auth-service $code ":(exclude)$code/tests" ":(exclude)$code/requirements-dev.txt"
+    published nginx services/nginx \
+        ':(exclude)services/nginx/nginx.ssl.conf' ':(exclude)services/nginx/conf.d'
+    published ohif services/ohif/docker
 fi
 blob=$(git rev-parse HEAD | git hash-object -w --stdin)
 tree=$(printf '100644 blob %s\tcommit\n' "$blob" | git mktree)
