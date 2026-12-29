@@ -161,6 +161,41 @@ class AutoUpdate(unittest.TestCase):
         self.assertFalse((self.here / "data/auto-update/installing").exists())
         self.assertFalse((self.here / "data/auto-update/before").exists())
 
+    # --- what GitHub marks ----------------------------------------------------
+
+    def push_and_check_out(self, words):
+        """A commit on master, and the checkout its run works on."""
+        self.write(self.developer / "README.md", words)
+        commit = self.commit(words, tested=False)
+        runner = Path(tempfile.mkdtemp(dir=self.root)) / "runner"
+        self.git("clone", "-q", self.github, runner, cwd=self.root)
+        return commit, runner
+
+    def mark(self, runner):
+        run(SH, ".github/mark-tested.sh", cwd=runner, env=self.env)
+        return self.git("show", "tested:commit", cwd=self.github)
+
+    def test_older_run_that_ends_last(self):
+        older, first = self.push_and_check_out("older")
+        newer, second = self.push_and_check_out("newer")
+        self.assertEqual(self.mark(second), newer)
+        self.assertEqual(self.mark(first), newer)
+
+    def test_commit_taken_off_master(self):
+        kept, first = self.push_and_check_out("kept")
+        self.assertEqual(self.mark(first), kept)
+        _, removed = self.push_and_check_out("removed")
+        self.git("reset", "-q", "--hard", kept)
+        self.git("push", "-q", "--force", "origin", "master")
+        self.assertEqual(self.mark(removed), kept)
+
+        # Marked, then taken off: the next run puts the mark back on master.
+        removed, second = self.push_and_check_out("removed too")
+        self.assertEqual(self.mark(second), removed)
+        self.git("push", "-q", "origin", f"{removed}:refs/heads/elsewhere")
+        self.git("push", "-q", "--force", "origin", f"{kept}:master")
+        self.assertEqual(self.mark(first), kept)
+
     # --- what it installs ---------------------------------------------------
 
     def test_nothing_new(self):

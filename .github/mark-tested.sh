@@ -7,8 +7,18 @@
 # from the token it gives to a workflow.
 set -eu
 
+on_master() { git merge-base --is-ancestor "$1" origin/master; }
+
+# As they are now: another run may have ended, or master may have been rewritten
+# while the tests were running.
+git fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+if ! on_master HEAD; then
+    echo "This commit is no longer on master."
+    exit 0
+fi
 if previous=$(git rev-parse -q --verify refs/remotes/origin/tested); then
-    if git merge-base --is-ancestor HEAD "$(git show "$previous:commit")"; then
+    marked=$(git show "$previous:commit")
+    if on_master "$marked" && git merge-base --is-ancestor HEAD "$marked"; then
         echo "This commit, or a later one, is already marked."
         exit 0
     fi
