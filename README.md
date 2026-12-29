@@ -309,6 +309,29 @@ then point `docker-compose.yml` at your registry.
 
 ## Updating
 
+### Automatically
+
+`scripts/auto-update.sh` brings an installation to the last version that passed
+every test on GitHub: files, image versions, restart, checks. If something no
+longer answers, it goes back to the version that was running. Run it once a
+night, as the user who owns the directory. With cron:
+
+```
+0 1 * * * /path/to/orthanc-authelia/scripts/auto-update.sh
+```
+
+On a Synology, with the Task Scheduler:
+[docs/EXPLOITATION.md](docs/EXPLOITATION.md). `scripts/auto-update.sh --check`
+says what it would do and changes nothing.
+
+It leaves the rest to you, and says why: a new version of Orthanc, Authelia or
+the database, VolView, a change in your configuration files.
+
+Whoever can push to this repository can then run code on your machine. If you
+would rather not depend on it, schedule the script on a clone of your own fork.
+
+### By hand
+
 `docker-compose.yml` is your own copy, which git never touches: the image
 versions in it are changed by hand.
 
@@ -345,7 +368,7 @@ The same suite, the image builds and the repository consistency checks run on
 every push, together with an **end-to-end test of a fresh installation**:
 `bootstrap.sh`, `docker compose up`, then a real browser runs the setup wizard,
 signs in, goes through every panel tab, uploads a DICOM image and opens it in
-OHIF, before the backup script and `apply.sh` run. See
+OHIF, before the backup script, `apply.sh` and the automatic update run. See
 `.github/workflows/tests.yml`.
 
 To run it yourself, on a throwaway clone (it generates the configuration in

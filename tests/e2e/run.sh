@@ -4,7 +4,7 @@
 # =============================================================================
 # What a new user does, start to finish: bootstrap.sh, docker compose up, the
 # setup wizard, sign-in, the admin panel, a DICOM upload shown in OHIF, the
-# nightly backup script and apply.sh. Every problem found by hand on a fresh
+# nightly backup script, apply.sh and the automatic update. Every problem found by hand on a fresh
 # install so far (clock check, a false Cloudflare alarm, scripts hard-coding
 # one installation, docker-compose v1) would have failed here first.
 #
@@ -128,6 +128,11 @@ ls "$dumps"/orthanc-*.dump >/dev/null
 step "apply.sh"
 sh scripts/apply.sh | tee /tmp/e2e-apply.log
 grep -q "Deployment verified" /tmp/e2e-apply.log
+
+if [ "$E2E_SSL" != custom ]; then
+    step "auto-update.sh: a version that works, then one that does not start"
+    bash tests/e2e/auto-update.sh
+fi
 
 step "change the public address from the panel: $E2E_URL -> $E2E_NEW_URL"
 in_browser /e2e/move.py change
