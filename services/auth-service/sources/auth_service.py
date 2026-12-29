@@ -87,20 +87,24 @@ _resource_info_cache = {}  # {key: (info_dict, timestamp)}
 
 # Orthanc is not governed by its HTTP credentials but by its authorization
 # plugin: even with ORTHANC_ADMIN_USER/PASS, a GET /studies answers 403
-# (measured on 2026-08-29). The plugin does however accept a token in the
-# `auth-token` header (TokenHttpHeaders in orthanc.json), which it then sends
-# back to us for validation: the value "admin" opens the administrator profile.
+# (measured on 2026-08-29). The plugin reads the caller's identity in a header
+# (TokenHttpHeaders in orthanc.json) and sends it back to us for validation:
+# the value "admin" in GROUP_HEADER opens the administrator profile.
 #
 # Without this header, EVERY call from this module silently got a 403 --
 # _orthanc_get returned None and the caller made do with an empty value. That
 # is why the share manager showed no patient name: the lookup failed, without a
 # word in the logs.
 #
-# Harmless from the Internet: nginx runs auth_request BEFORE proxying, and a
-# client that injects auth-token / X-Auth-User / Remote-User itself is
-# redirected to authentication (checked on all four headers). This value is
-# only used between containers, on the closed Docker network.
+# GROUP_HEADER is the ONLY place a group name is accepted from. nginx sets it on
+# every route to Orthanc, to the group Authelia returned or to nothing
+# (services/nginx/conf.d/). The plugin also looks for a token in places the
+# visitor fills in: the address, auth-token, X-Auth-User, Authorization. Only
+# share tokens are accepted there. The check used to stop at "is this visitor
+# signed in", which is not enough: a signed-in account must not choose its own
+# group either (fixed on 2026-12-29).
 ADMIN_GROUP = os.getenv("ADMIN_GROUP", "admin")
+GROUP_HEADER = "Remote-User"
 ORTHANC_INTERNAL_TOKEN = ADMIN_GROUP
 
 
@@ -109,7 +113,7 @@ def _orthanc_get(path):
     url = f"{ORTHANC_API_URL}{path}"
     try:
         req = urllib.request.Request(url)
-        req.add_header("auth-token", ORTHANC_INTERNAL_TOKEN)
+        req.add_header(GROUP_HEADER, ORTHANC_INTERNAL_TOKEN)
         with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError) as err:
@@ -125,7 +129,7 @@ def _orthanc_post(path, body):
         req = urllib.request.Request(
             url, data=data, method="POST",
             headers={"Content-Type": "application/json",
-                     "auth-token": ORTHANC_INTERNAL_TOKEN},  # cf. _orthanc_get
+                     GROUP_HEADER: ORTHANC_INTERNAL_TOKEN},  # cf. _orthanc_get
         )
         with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -331,8 +335,8 @@ VALID_USERS = {
     os.getenv("AUTH_USERNAME", "share-user"): os.getenv("AUTH_PASSWORD", "change-me")
 }
 
-USER_ROLES = {
-    "admin": "admin-role",
+USER_ROLES = {  # highest first
+    ADMIN_GROUP: "admin-role",
     "doctor": "doctor-role",
     "external": "external-role"
 }
@@ -457,6 +461,18 @@ def verify_admin_auth(request: Request):
 def normalize_bearer_token(token_value: str) -> str:
     """Remove Bearer prefix if present"""
     return token_value[7:] if token_value.startswith("Bearer ") else token_value
+
+def announced_role(body: dict) -> str:
+    """Role of the signed-in user an Orthanc plugin request is about, or "".
+
+    token-key is the name of the header or parameter where the plugin found the
+    value: a group name counts only in the header nginx fills in. Group names
+    are compared whole, as in verify_admin_auth.
+    """
+    if str(body.get("token-key") or "").lower() != GROUP_HEADER.lower():
+        return ""
+    groups = {g.strip() for g in str(body.get("token-value") or "").split(",")}
+    return next((role for group, role in USER_ROLES.items() if group in groups), "")
 
 def _public_port():
     """Port written in PUBLIC_URL (.env), None when it is 443 or unknown.
@@ -601,9 +617,9 @@ async def validate_token(request: Request, username: str = Depends(verify_basic_
     logger.debug(f"Level: {level}, Method: {method}, URI: {uri}")
     logger.debug(f"Orthanc ID: {orthanc_id}, DICOM UID: {dicom_uid}")
     
-    # Check user session tokens (mapped from nginx groups)
-    if token_value in USER_ROLES:
-        role = USER_ROLES[token_value]
+    # Signed-in user: the group nginx announces
+    role = announced_role(body)
+    if role:
         granted = check_permission_for_role(role, level, method, uri)
         return JSONResponse(content={
             "granted": granted,
@@ -822,11 +838,12 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
     # multi-site setups). Single instance here -> we don't need it; body.get()
     # simply ignores the extra field.
 
-    # token-value = the Authelia group injected by nginx (Remote-Groups), OR
-    # empty/absent for an ANONYMOUS request. Since Authorization plugin v0.10.0,
-    # the plugin calls /user/get-profile even without a token, so we MUST always
-    # return a profile (never 401), including the anonymous case.
-    group = normalize_bearer_token(body.get("token-value", "") or "")
+    # token-value = the Authelia group injected by nginx (GROUP_HEADER), a share
+    # token, OR empty/absent for an ANONYMOUS request. Since Authorization plugin
+    # v0.10.0, the plugin calls /user/get-profile even without a token, so we
+    # MUST always return a profile (never 401), including the anonymous case.
+    value = normalize_bearer_token(body.get("token-value", "") or "")
+    role = announced_role(body)
 
     # --- Anonymous (no token) : upload-only -------------------------------
     # No user identity -> grant ONLY 'upload'. This is what authorizes the
@@ -834,7 +851,7 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
     # by Cloudflare Access + nginx Basic auth and reaches Orthanc WITHOUT a user
     # token. The plugin then asks for the anonymous profile and we allow the
     # upload while denying every read / list / delete / share.
-    if not group:
+    if not value:
         # authorized-labels: ["*"] (NOT [] as in the reference). Empirically the
         # Authorization plugin in orthancteam/orthanc:26.4.x denies POST
         # /instances for an anonymous profile with an empty labels array, even
@@ -867,7 +884,7 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
         })
 
     # --- Authenticated user : map Authelia group -> permissions ------------
-    if "admin" in group:
+    if role == "admin-role":
         user_name = TRANSLATIONS["ui"]["administrator"]
         permissions = ["view", "download", "upload", "delete", "modify", "anonymize", "share", "send", "settings", "edit-labels",
                        # Authorization plugin 0.12.1: the jobs page needs
@@ -875,10 +892,10 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
                        # cancel, delete) need admin-permissions. Audit logs
                        # need audit-logs. Without them, 403.
                        "view-jobs", "admin-permissions", "audit-logs"]
-    elif "doctor" in group:
+    elif role == "doctor-role":
         user_name = TRANSLATIONS["ui"]["doctor"]
         permissions = ["view", "download", "upload", "share", "send", "edit-labels"]
-    elif "external" in group:
+    elif role == "external-role":
         # The external group MUST be handled here, explicitly.
         #
         # It was not, and it was collateral damage from the 2026-08-27 fix:
@@ -913,8 +930,9 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
         #
         # The only legitimate values here are share tokens, issued by this
         # service and kept in Redis. Everything else must fall back to the
-        # anonymous profile -- upload allowed, no reading.
-        jeton = get_token(group)
+        # anonymous profile -- upload allowed, no reading. A group name that
+        # does not come from GROUP_HEADER is part of "everything else".
+        jeton = get_token(value)
         if not jeton or time.time() >= jeton.get("expires_at", 0):
             logger.warning("Profile refused: unknown or expired token")
             return JSONResponse(content={
@@ -932,10 +950,10 @@ async def get_user_profile(request: Request, username: str = Depends(verify_basi
 
     return JSONResponse(content={
         "name": user_name,
-        "user-id": group,                 # wire key is 'user-id' (NOT 'id')
+        "user-id": value,                 # wire key is 'user-id' (NOT 'id')
         "authorized-labels": ["*"],       # access to all labels
         "permissions": permissions,
-        "groups": [group],
+        "groups": [value],
         "validity": CACHE_VALIDITY_USER_SESSION
     })
 
@@ -1017,7 +1035,7 @@ async def create_token(token_type: str, request: Request):
     # Exact comparison on the comma-separated list, never by substring:
     # "nondoctor" must not pass for a doctor.
     groupes = {g.strip() for g in remote_groups.split(",") if g.strip()}
-    if not ({"admin", "doctor"} & groupes):
+    if not ({ADMIN_GROUP, "doctor"} & groupes):
         logger.warning(
             "Share refused: %s (groups: %s) is not allowed to share",
             remote_user, remote_groups,
@@ -1457,7 +1475,7 @@ def _archive_serie(serie_orthanc_id: str):
     sortie = tempfile.TemporaryFile()
     req = urllib.request.Request(
         f"{ORTHANC_API_URL}/series/{serie_orthanc_id}/archive",
-        headers={"auth-token": ORTHANC_INTERNAL_TOKEN},
+        headers={GROUP_HEADER: ORTHANC_INTERNAL_TOKEN},
     )
     with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT * 100) as rep:
         shutil.copyfileobj(rep, sortie)
@@ -1470,9 +1488,9 @@ _SERIES_SANS_IMAGE = {"SR", "KO", "PR", "RTSTRUCT", "RTPLAN", "RTDOSE"}
 
 
 # Groupes ayant un profil Orthanc. Le plugin reçoit le NOM du groupe dans
-# `auth-token` et en tire le profil : c'est la même lecture que celle que nginx
+# GROUP_HEADER et en tire le profil : c'est la même lecture que celle que nginx
 # fait pour un utilisateur connecté, donc les mêmes droits.
-_GROUPES_ORTHANC = ("admin", "doctor", "external")
+_GROUPES_ORTHANC = tuple(USER_ROLES)
 
 
 def _groupe_de_la_requete(request: Request):
@@ -1487,7 +1505,7 @@ def _groupe_de_la_requete(request: Request):
 def _orthanc_json_au_nom_de(path: str, groupe: str):
     """GET Orthanc avec le profil du groupe de l'utilisateur, JSON décodé."""
     req = urllib.request.Request(f"{ORTHANC_API_URL}{path}")
-    req.add_header("auth-token", groupe)
+    req.add_header(GROUP_HEADER, groupe)
     with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -1495,7 +1513,7 @@ def _orthanc_json_au_nom_de(path: str, groupe: str):
 def _archive_serie_au_nom_de(serie_id: str, groupe: str, destination):
     """Copie le zip d'une série, lu avec le profil du groupe, dans destination."""
     req = urllib.request.Request(f"{ORTHANC_API_URL}/series/{serie_id}/archive")
-    req.add_header("auth-token", groupe)
+    req.add_header(GROUP_HEADER, groupe)
     with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT * 100) as resp:
         shutil.copyfileobj(resp, destination)
 
@@ -1684,10 +1702,13 @@ def verify_share(request: Request, token: str = ""):
     here would exhaust a 50-use token in a single viewing. The count stays
     where it was, on /share/ (once per link opening) and in /tokens/validate.
     """
+    uri = request.headers.get("x-original-uri", "")
+    chemin, params = _lire_adresse(uri)
     if not token:
-        uri = request.headers.get("x-original-uri", "")
-        parsed = urllib.parse.urlparse(uri)
-        token = (urllib.parse.parse_qs(parsed.query).get("token") or [""])[0]
+        # Exactly one: nginx and Orthanc each read the token from the address
+        # too, and all three must be talking about the same one.
+        jetons = [valeur for nom, valeur in params if nom.lower() == "token"]
+        token = jetons[0] if len(jetons) == 1 else ""
 
     token = normalize_bearer_token(token or "")
     if not token:
@@ -1729,12 +1750,8 @@ def verify_share(request: Request, token: str = ""):
     # request. Rule: a share link gives access to ONE study, never to an
     # inventory. Anything that does not explicitly designate the covered study
     # is refused.
-    uri = request.headers.get("x-original-uri", "")
     if not _partage_couvre_uri(donnees, uri):
-        logger.warning(
-            "Share refused: out of scope, path %s",
-            urllib.parse.urlparse(uri).path,
-        )
+        logger.warning("Share refused: out of scope, path %s", chemin)
         return Response(status_code=403)
 
     return Response(status_code=204)
@@ -1750,51 +1767,60 @@ def _etudes_du_jeton(donnees: dict) -> set:
     return uids
 
 
+# The addresses a share link may ask for, in the form OHIF writes them. Each part
+# of the path starts with a letter or a digit: no empty or relative part.
+_ADRESSE_PARTAGE = re.compile(
+    r"/wado/?|/dicom-web/studies(?:/[0-9A-Za-z][0-9A-Za-z.,_-]*)*/?")
+# Parameters: a keyword, or a tag number (0020000D).
+_PARAMETRE_PARTAGE = re.compile(r"[A-Za-z_]+|[0-9A-Fa-f]{8}")
+_PARAMETRES_ETUDE = {"studyinstanceuid", "0020000d", "studyuid"}
+
+
+def _lire_adresse(uri: str) -> tuple:
+    """Path and parameters of an address, split where Orthanc splits it."""
+    chemin, _, requete = uri.partition("?")
+    return chemin, urllib.parse.parse_qsl(requete, keep_blank_values=True)
+
+
 def _partage_couvre_uri(donnees: dict, uri: str) -> bool:
     """Does the token allow this precise URI?
 
     Fail-closed: anything not explicitly recognised is refused. An unexpected
     URI must cost a share that does not open, never an inventory that leaks.
+
+    nginx passes the address on exactly as the client wrote it, so what is
+    checked here must have only one possible reading: only the plain forms
+    above are accepted, never a cleaned-up version of something else.
     """
+    chemin, params = _lire_adresse(uri)
+    if "#" in uri or not _ADRESSE_PARTAGE.fullmatch(chemin):
+        return False
+    if not all(_PARAMETRE_PARTAGE.fullmatch(nom) for nom, _ in params):
+        return False
+
+    # Every study the address names must be covered by the token, wherever it
+    # is named and however the parameter is spelled: given twice, Orthanc keeps
+    # the last one.
+    etude = chemin.strip("/").split("/")[2:3]  # /dicom-web/studies/<study>/...
+    nommees = etude + [v for nom, v in params if nom.lower() in _PARAMETRES_ETUDE]
     autorisees = _etudes_du_jeton(donnees)
-    if not autorisees:
+    if not all(uid in autorisees for uid in nommees):
         return False
+    if etude:
+        return True
 
-    parsed = urllib.parse.urlparse(uri or "")
-    chemin = parsed.path
-    params = urllib.parse.parse_qs(parsed.query)
-
-    # DICOMweb: /dicom-web/studies/<StudyInstanceUID>/... The segment after
-    # "studies" must be the shared study. An enumeration -- /dicom-web/studies
-    # on its own, with or without filters -- has no such segment: it is
-    # refused, and that is the whole point of the fix.
-    prefixe = "/dicom-web/studies"
-    if chemin.startswith(prefixe):
-        reste = chemin[len(prefixe):].lstrip("/")
-        if reste:
-            return reste.split("/")[0] in autorisees
-
-        # No study segment: this is a QIDO request. It is NOT refused outright
-        # -- OHIF uses it to resolve the study to open, with a StudyInstanceUID
-        # filter. Refusing it wholesale cut sharing off: the viewer fell back
-        # to "notfoundstudy".
-        #
-        # The rule is therefore: a QIDO must designate the shared study through
-        # its filter. Without a filter, or with a filter aimed at something
-        # else, it is an inventory, and it is refused. The filter name may be
-        # written in clear or as a tag number (0020000D), both are accepted.
-        for cle in ("StudyInstanceUID", "0020000D", "0020000d"):
-            valeurs = params.get(cle) or []
-            if valeurs:
-                return all(v in autorisees for v in valeurs)
-        return False
-
-    # WADO-URI : /wado?requestType=WADO&studyUID=...&objectUID=...
-    if chemin.rstrip("/") == "/wado":
-        demandee = (params.get("studyUID") or params.get("studyInstanceUID") or [""])[0]
-        return bool(demandee) and demandee in autorisees
-
-    return False
+    # No study in the path. For DICOMweb this is a search (QIDO). It is NOT
+    # refused outright -- OHIF uses it to resolve the study to open, with a
+    # StudyInstanceUID filter. Refusing it wholesale cut sharing off: the viewer
+    # fell back to "notfoundstudy". But without that filter it is an inventory.
+    #
+    # The filter must be spelled in a way Orthanc is known to read: it silently
+    # ignores the parameters it does not know.
+    noms = {nom for nom, _ in params}
+    if chemin.startswith("/wado"):
+        # /wado?requestType=WADO&studyUID=...&objectUID=...
+        return "studyUID" in noms
+    return bool(noms & {"StudyInstanceUID", "0020000D"})
 
 
 @app.get("/health")

@@ -2,8 +2,8 @@
 
 Setup wizard -> Authelia sign-in -> admin panel (every tab, a write, per-browser
 language) -> DICOM upload -> DICOMweb query and frame -> OHIF viewer -> study ZIP
-and VolView -> Orthanc Explorer 2 menu -> share page and link. Prints one line per
-check and exits non-zero if any failed.
+and VolView -> Orthanc Explorer 2 menu -> share page and link -> the link opened
+without an account. Prints one line per check and exits non-zero if any failed.
 
 Run by tests/e2e/run.sh inside the Playwright image, network host:
     python browser.py            (E2E_URL defaults to https://pacs.localhost:30443)
@@ -217,6 +217,10 @@ with sync_playwright() as p:
     r = page.request.get(f"{URL}/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/1",
                          headers={"Accept": "multipart/related; type=application/octet-stream"})
     check("its pixels are served (WADO-RS frame)", r.status == 200 and len(r.body()) > 64 * 64, f"HTTP {r.status}")
+    # Orthanc reads who is asking in these headers: nginx must not let the
+    # browser's own values through. Were they to arrive, this would be a 403.
+    r = page.request.get(URL + "/modalities", headers={"auth-token": "external", "X-Auth-User": "external"})
+    check("Orthanc takes no identity from the browser", r.status == 200, f"HTTP {r.status}")
     viewer = ctx.new_page()
     viewer_errors = watch_errors(viewer, [])
     viewer.goto(f"{URL}/ohif/viewer?StudyInstanceUIDs={study}")
@@ -278,6 +282,23 @@ with sync_playwright() as p:
     link = new_token(page, "ohif-viewer-publication", study, orthanc_study)["Url"]
     check("a share link is on the public address, port included", link.startswith(URL + "/share/?token="),
           link.split("token=")[0])
+
+    # Someone who received the link: no account, no session.
+    guest = browser.new_context(ignore_https_errors=True, locale="fr-FR")
+    visitor = guest.new_page()
+    try:
+        with visitor.expect_response(lambda resp: f"/instances/{instance}/frames/" in resp.url,
+                                     timeout=60000) as loaded:
+            visitor.goto(link, wait_until="commit")  # this page redirects at once
+        status = loaded.value.status
+    except Exception as err:  # noqa: BLE001 -- reported as a failed check
+        status = str(err)[:200]
+    check("the share link shows the images without an account", status == 200, f"HTTP {status}")
+    r = guest.request.get(f"{URL}/dicom-web/studies?limit=10&token={link.split('token=')[-1]}",
+                          headers={"Accept": "application/dicom+json"})
+    check("the share link does not list the studies", r.status == 403, f"HTTP {r.status}")
+    guest.close()
+
     check("no JavaScript or console error", not errors, " | ".join(errors[:4]))
     check("no JavaScript error in OHIF", not [e for e in viewer_errors if e.startswith("JS")],
           " | ".join(viewer_errors[:3]))

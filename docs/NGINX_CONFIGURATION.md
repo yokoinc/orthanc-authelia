@@ -72,7 +72,6 @@ We have **prepared** the infrastructure for self-hosted SSL certificates:
 - `conf.d/proxy_headers.conf` - Standard proxy headers
 - `conf.d/security_headers.conf` - Security headers
 - `conf.d/cors_headers.conf` - CORS configuration
-- `conf.d/extract_token.conf` - Token extraction logic
 
 ### Static Content
 - `html/errors/` - Custom error pages

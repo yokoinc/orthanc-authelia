@@ -50,16 +50,13 @@ ORTHANC_URL = os.environ.get("ORTHANC_URL", "http://orthanc:8042")
 ORTHANC_USER = os.environ.get("ORTHANC_ADMIN_USER", "")
 ORTHANC_PASS = os.environ.get("ORTHANC_ADMIN_PASS", "")
 
-# Orthanc's Authorization plugin identifies the caller through a token carried
-# by one of its TokenHttpHeaders (X-Auth-User, Remote-User, auth-token), then
-# asks auth-service -- that is, us -- for the matching profile. Without that
-# header our calls are seen as anonymous, a profile that only holds the
-# "upload" permission: POST /tools/reset then answers 403 and every config
-# change fails at reload time.
-# The default value mirrors what nginx injects for the admin group
-# (map $groups -> $auth_token in nginx.ssl.conf).
-ORTHANC_AUTH_TOKEN = os.environ.get("ORTHANC_AUTH_TOKEN", "admin-token")
-ORTHANC_AUTH_HEADERS = {"auth-token": ORTHANC_AUTH_TOKEN}
+# Orthanc's Authorization plugin identifies the caller through a header
+# (TokenHttpHeaders in orthanc.json), then asks auth-service -- that is, us --
+# for the matching profile. Without it our calls are seen as anonymous, a
+# profile that only holds the "upload" permission: POST /tools/reset then
+# answers 403 and every config change fails at reload time.
+# Same header and same group as auth_service.py: see GROUP_HEADER there.
+ORTHANC_AUTH_HEADERS = {"Remote-User": os.getenv("ADMIN_GROUP", "admin")}
 
 # How a configuration change reaches Orthanc.
 #
@@ -1392,13 +1389,10 @@ async def _orthanc(method: str, path: str, timeout: float = 15,
                    **kwargs: Any) -> httpx.Response:
     """Call Orthanc's API with the service account.
 
-    ORTHANC_AUTH_HEADERS carries the group token, which is what the
-    Authorization plugin resolves a profile from. Not Remote-User: the
-    plugin's TokenHttpHeaders lists ["X-Auth-User", "Remote-User",
-    "auth-token"] and the LAST recognised header wins, so sending Remote-User
-    alone resolves the profile of a *user* named admin rather than the admin
-    group -- a call that then passes for anonymous, a profile holding only
-    the upload permission.
+    ORTHANC_AUTH_HEADERS carries the group, which is what the Authorization
+    plugin resolves a profile from. The service account alone is not enough:
+    the call would pass for anonymous, a profile holding only the upload
+    permission.
     """
     _require_orthanc_creds()
     async with httpx.AsyncClient(timeout=timeout) as client:
