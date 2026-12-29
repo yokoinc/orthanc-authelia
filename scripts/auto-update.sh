@@ -134,15 +134,20 @@ pin() { # old image, new image
     done
 }
 
+# With a limit, below too: a Docker that hangs must not leave the PACS half
+# updated.
+apply() { timeout 900 sh scripts/apply.sh "$@" </dev/null; }
+
 # Puts the files now in place into service, and asks the stack for answers.
 serve() { # commit before, commit now
+    sync
     [ -n "$SERVICES" ] || return 0
     # nginx copies conf.d when its container is created: a file that has left
     # the repository would still be loaded.
     git diff --quiet --no-renames --diff-filter=D "$1" "$2" -- services/nginx/conf.d ||
-        docker compose up -d --force-recreate --no-deps --no-build nginx </dev/null || return 1
+        timeout 900 docker compose up -d --force-recreate --no-deps --no-build nginx </dev/null || return 1
     # shellcheck disable=SC2086  # one argument per service
-    sh scripts/apply.sh $SERVICES </dev/null
+    apply $SERVICES
 }
 
 install() {
@@ -159,11 +164,18 @@ restore() {
 }
 
 # Files first: a compose file must never name an image older than its nginx.
+# They are put back once: whoever repairs them afterwards must not lose that.
 go_back() {
     say "== Going back to $(short "$FROM") =="
-    restore && git reset -q --keep "$FROM" && serve "$TO" "$FROM"
+    if [ -d "$STATE/before" ]; then
+        restore && git reset -q --hard "$FROM" && rm -rf "$STATE/before" || return 1
+    fi
+    serve "$TO" "$FROM"
 }
 
+# Where this run is, for the next one if it is interrupted: written in one
+# piece, and on the disk with all the rest before anything else moves.
+note() { say "$*" > "$STATE/new" && mv "$STATE/new" "$STATE/installing" && sync; }
 forget() { rm -f "$STATE/installing"; rm -rf "$STATE/before"; }
 
 # In a function: the shell has read all of it before the first line runs, and
@@ -177,6 +189,10 @@ main() {
     esac
     cd "$(dirname "$0")/.." || exit 2
 
+    # First: what root would write here, the owner could not write any more.
+    if [ ! -O .git ]; then
+        say "NOT UPDATED: to be run by the user who owns $PWD, not by $(id -un)."; exit 1
+    fi
     if [ -z "$CHECK" ]; then
         if ! (umask 077; mkdir -p "$STATE") || [ ! -w "$STATE" ]; then
             say "NOT UPDATED: $(id -un) cannot write in $PWD/$STATE."; exit 1
@@ -187,28 +203,32 @@ main() {
         fi
     fi
 
-    [ -O .git ] || finish 1 "NOT UPDATED: to be run by the user who owns $PWD, not by $(id -un)."
     [ "$(git symbolic-ref -q --short HEAD)" = master ] ||
         finish 1 "NOT UPDATED: this copy is not on the master branch."
-    [ -z "$(git status --porcelain --untracked-files=no)" ] ||
-        finish 1 "NOT UPDATED: files that come from git were modified here (git status lists them)."
-    docker ps -q >/dev/null 2>&1 || finish 1 "NOT UPDATED: Docker does not answer $(id -un)."
+    timeout 60 docker ps -q >/dev/null 2>&1 || finish 1 "NOT UPDATED: Docker does not answer $(id -un)."
 
     # A run that a power cut or a restart interrupted is finished first, unless
     # someone has been here since.
     RESUME='' PHASE=''
     if [ -f "$STATE/installing" ]; then
         read -r FROM TO PHASE < "$STATE/installing"
-        case $(git rev-parse HEAD) in
-            "$FROM" | "$TO") RESUME=yes ;;
-            *) [ -n "$CHECK" ] || forget ;;
-        esac
+        here=$(git rev-parse HEAD)
+        if [ "$here" = "$FROM" ] || { [ "$here" = "$TO" ] && [ -d "$STATE/before" ]; }; then
+            RESUME=yes
+        elif [ -z "$CHECK" ]; then
+            forget
+        fi
     fi
     if [ -n "$RESUME" ]; then
-        [ -z "$CHECK" ] || finish 0 "An update was interrupted: the next run finishes it."
-        say "The previous run was interrupted: finishing it."
+        [ -z "$CHECK" ] || finish 0 "The last update is not over: the next run finishes it."
+        say "The last update is not over: finishing it."
+        # git and the compose files too may have been cut short.
+        find .git -name '*.lock' -exec rm -f {} +
+        [ "$PHASE" = back ] || git reset -q --hard "$TO"
         docker compose config -q </dev/null 2>/dev/null || restore
     else
+        [ -z "$(git status --porcelain --untracked-files=no)" ] ||
+            finish 1 "NOT UPDATED: files that come from git were modified here (git status lists them)."
         FROM=$(git rev-parse HEAD)
         timeout 120 git fetch -q origin +refs/heads/master:refs/remotes/origin/master \
             +refs/heads/tested:refs/remotes/origin/tested </dev/null ||
@@ -257,7 +277,7 @@ It did not work"*)
         fi
     fi
 
-    for m in $MOVES; do
+    [ "$PHASE" = back ] || for m in $MOVES; do
         docker image inspect "${m#*>}" >/dev/null 2>&1 ||
             timeout 1800 docker pull -q "${m#*>}" >/dev/null </dev/null ||
             finish 1 "NOT UPDATED: ${m#*>} cannot be downloaded."
@@ -265,7 +285,7 @@ It did not work"*)
 
     if [ -z "$RESUME" ]; then
         # A problem that was there before must not be blamed on the new version.
-        if [ -n "$SERVICES" ] && ! sh scripts/apply.sh --check > "$STATE/checks" 2>&1 </dev/null; then
+        if [ -n "$SERVICES" ] && ! apply --check > "$STATE/checks" 2>&1; then
             cat "$STATE/checks"
             finish 1 "NOT UPDATED: the installation already has a problem, shown above."
         fi
@@ -275,11 +295,12 @@ It did not work"*)
             [ ! -f "$f" ] || { [ -w "$f" ] && cat "$f" > "$STATE/before/$f"; } ||
                 finish 1 "NOT UPDATED: $(id -un) cannot write $f."
         done
-        say "$FROM $TO" > "$STATE/installing"
+        note "$FROM $TO" || finish 1 "NOT UPDATED: cannot write in $STATE."
     fi
 
     if [ "$PHASE" != back ]; then
         if ! git merge -q --ff-only "$TO"; then
+            git reset -q --hard "$FROM"
             forget
             finish 1 "NOT UPDATED: git cannot move to $(short "$TO")."
         fi
@@ -289,8 +310,8 @@ It did not work"*)
             [ -n "$SERVICES" ] || finish 0 "UPDATED to $(short "$TO"): nothing to restart."
             finish 0 "UPDATED to $(short "$TO"): everything answers."
         fi
-        say "$FROM $TO back" > "$STATE/installing"
         printf '%s\nIt did not work here on %s.\n' "$TO" "$(date '+%Y-%m-%d')" > "$STATE/skipped"
+        note "$FROM $TO" back
     fi
     if go_back; then
         forget

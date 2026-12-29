@@ -26,7 +26,7 @@
 #   scripts/apply.sh                 recreates what changed, then refreshes nginx
 #   scripts/apply.sh authelia        same, limited to one service
 #   scripts/apply.sh ohif orthanc    same, several services
-#   scripts/apply.sh --check         only the checks at the end, touches nothing
+#   scripts/apply.sh --check         only the checks, touches nothing
 #
 # --no-build is always passed: auth-service carries `pull_policy: build` and
 # would otherwise be rebuilt from the local sources, replacing the image in
@@ -36,8 +36,6 @@
 set -eu
 PATH=/usr/local/bin:$PATH
 cd "$(dirname "$0")/.."
-
-if [ "${1:-}" != --check ]; then
 
 # ---------------------------------------------------------------------------
 # Safeguard: never (re)start Authelia on an invalid configuration
@@ -62,6 +60,8 @@ if docker ps --format '{{.Names}}' | grep -qx orthanc-authelia; then
     fi
     echo "   configuration valid"
 fi
+
+if [ "${1:-}" != --check ]; then
 
 # `docker compose` (v2, a docker plugin) on current installs; the standalone
 # `docker-compose` where only that exists (older DSM). The script used to call
@@ -266,6 +266,13 @@ if [ "$ERREURS" -gt 0 ]; then
     ECHECS=$((ECHECS + 1))
 else
     echo "   (0 = no unreachable upstream, no configuration error)"
+fi
+
+# nginx looks its upstreams up when it starts. With one of them stopped since,
+# VolView for instance, it still runs, and would not come back.
+if ! essai=$(docker exec orthanc-nginx nginx -t 2>&1); then
+    echo "   nginx would not start again: $(echo "$essai" | grep -m 1 emerg || echo "$essai" | tail -n 1)"
+    ECHECS=$((ECHECS + 1))
 fi
 
 echo

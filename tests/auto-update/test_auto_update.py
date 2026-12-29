@@ -13,6 +13,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:    # Windows
+    fcntl = None
+
 REPO = Path(__file__).resolve().parents[2]
 SH = shutil.which("sh")
 AUTH = "ghcr.io/yokoinc/orthanc-auth-service"
@@ -56,14 +61,29 @@ printf 'apply %s\n' "$*" >> "$STUB/log"
 [ ! -e "$STUB/stack-is-down" ] || exit 1
 [ "$1" != --check ] || exit 0
 [ ! -e "$STUB/no-version-works" ] || exit 1
-[ ! -e "$STUB/power-cut" ] || { rm "$STUB/power-cut"; kill -9 $PPID; exit 1; }
+[ ! -e "$STUB/power-cut" ] || { rm "$STUB/power-cut"; kill -9 0; }
 ! grep -q DOES-NOT-WORK services/nginx/nginx.ssl.conf
 """
 
+# The limit is reached at once by what the test says hangs.
+TIMEOUT = r"""#!/bin/sh
+shift
+if [ -e "$STUB/hangs" ] && printf '%s\n' "$*" | grep -qf "$STUB/hangs"; then rm "$STUB/hangs"; exit 124; fi
+"$@"
+exit
+"""
 
-def run(*command, cwd, env=None, check=True):
+# What a power cut would leave: the files as they were at the last `sync`.
+SYNC = r"""#!/bin/sh
+cp docker-compose.yml services/nginx/nginx.ssl.conf "$STUB/disk"
+[ -e "$STUB/power-cut-going-back" ] && grep -qs ' back$' data/auto-update/installing || exit 0
+rm "$STUB/power-cut-going-back"; kill -9 0
+"""
+
+
+def run(*command, cwd, env=None, check=True, **options):
     done = subprocess.run(command, cwd=cwd, env=env, text=True, encoding="utf-8",
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
     if check and done.returncode:
         raise AssertionError(f"{' '.join(command)}: {done.returncode}\n{done.stdout}")
     return done
@@ -82,9 +102,10 @@ class AutoUpdate(unittest.TestCase):
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.org",
         }
-        self.stub.mkdir()
-        self.write(self.stub / "docker", DOCKER)
-        (self.stub / "docker").chmod(0o755)
+        (self.stub / "disk").mkdir(parents=True)
+        for name, text in {"docker": DOCKER, "timeout": TIMEOUT, "sync": SYNC}.items():
+            self.write(self.stub / name, text)
+            (self.stub / name).chmod(0o755)
 
         self.git("init", "-q", "--bare", "-b", "master", self.github, cwd=self.root)
         self.git("clone", "-q", self.github, self.developer, cwd=self.root)
@@ -159,6 +180,11 @@ class AutoUpdate(unittest.TestCase):
         self.assertEqual(self.compose.read_bytes(), before)
         self.assertEqual(self.applied(log), [])
         self.assertFalse([line for line in log if "compose up" in line])
+
+    def assertOnTheDisk(self):
+        """The services were restarted once their files were on the disk."""
+        for file in self.compose, self.here / "services/nginx/nginx.ssl.conf":
+            self.assertEqual((self.stub / "disk" / file.name).read_bytes(), file.read_bytes())
 
     def assertInstalled(self, commit, *images):
         self.assertEqual(self.head(self.here), commit)
@@ -242,6 +268,7 @@ class AutoUpdate(unittest.TestCase):
         self.assertEqual(self.applied(log), ["apply auth-service"])
         self.assertIn(f"docker pull -q {AUTH}:9.0.0", log)
         self.assertIn("UPDATED", out)
+        self.assertOnTheDisk()
         # Only the image and the version shown by the panel have moved.
         self.assertEqual(self.compose.read_text(encoding="utf-8").rstrip(),
                          before.replace(f"{AUTH}:{self.auth}", f"{AUTH}:9.0.0")
@@ -462,30 +489,62 @@ class AutoUpdate(unittest.TestCase):
         self.assertUntouched(log, before)
         (self.stub / "docker-is-down").unlink()
 
+        self.write(self.stub / "hangs", "docker ps")
+        out, log = self.update(expect=1)
+        self.assertIn("Docker does not answer", out)
+        self.assertUntouched(log, before)
+
         self.git("checkout", "-q", "-b", "other", cwd=self.here)
         _, log = self.update(expect=1)
         self.assertUntouched(log, before)
 
-    @unittest.skipUnless(shutil.which("flock"), "no flock here")
+    @unittest.skipUnless(fcntl and shutil.which("flock"), "no flock here")
     def test_one_run_at_a_time(self):
         before = self.compose.read_bytes()
         self.bump("9.0.0")
         self.commit("auth-service 9.0.0")
         (self.here / "data/auto-update").mkdir(parents=True)
-        other = subprocess.Popen(["flock", "data/auto-update/lock", "sleep", "60"], cwd=self.here)
-        self.addCleanup(other.wait)
-        self.addCleanup(other.kill)
-        while subprocess.run(["flock", "-n", "data/auto-update/lock", "true"], cwd=self.here).returncode == 0:
-            pass
-        out, log = self.update(expect=1)
+        with (self.here / "data/auto-update/lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            out, log = self.update(expect=1)
         self.assertIn("another run", out)
         self.assertUntouched(log, before)
+        self.update()
 
     def test_github_does_not_answer(self):
         before = self.compose.read_bytes()
         self.github.rename(self.root / "elsewhere.git")
         _, log = self.update(expect=1)
         self.assertUntouched(log, before)
+
+    def test_file_of_mine_where_git_wants_to_write(self):
+        before = self.compose.read_bytes()
+        self.write_in("services/nginx/conf.d/new.conf", "# x\n")
+        self.commit("nginx: one more file")
+        mine = self.here / "services/nginx/conf.d/new.conf"
+        self.write(mine, "mine")
+        out, log = self.update(expect=1)
+        self.assertIn("git cannot move", out)
+        self.assertUntouched(log, before)
+        self.assertEqual(mine.read_text(encoding="utf-8"), "mine")
+        mine.unlink()
+        self.update()
+        self.assertInstalled(self.head(self.developer))
+
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 0)() == 0, "root writes everywhere")
+    def test_directory_that_cannot_be_written(self):
+        before = self.compose.read_bytes()
+        self.edit("services/nginx/nginx.ssl.conf", "upstream orthanc {", "# x\n    upstream orthanc {")
+        self.write_in("services/ohif/config/app-config.js", "// x\n")
+        commit = self.commit("nginx and ohif")
+        closed = self.here / "services/ohif/config"
+        closed.chmod(0o500)
+        out, log = self.update(expect=1)
+        closed.chmod(0o755)
+        self.assertIn("git cannot move", out)
+        self.assertUntouched(log, before)
+        self.update()    # nothing half done stands in the way
+        self.assertInstalled(commit)
 
     @unittest.skipIf(getattr(os, "geteuid", lambda: 0)() == 0, "root writes everywhere")
     def test_compose_file_that_cannot_be_written(self):
@@ -522,6 +581,7 @@ class AutoUpdate(unittest.TestCase):
         out, log = self.update(expect=1)
         self.assertIn(f"Back on {self.installed[:7]}", out)
         self.assertInstalled(self.installed, f"{AUTH}:{self.auth}")
+        self.assertOnTheDisk()
         self.assertEqual(self.compose.read_bytes(), before)
         self.assertEqual(self.compose.stat().st_ino, inode)
         # Once for the new version, once for the one it goes back to.
@@ -545,16 +605,50 @@ class AutoUpdate(unittest.TestCase):
         self.bump("9.0.0")
         self.commit("auth-service 9.0.0")
         (self.stub / "no-version-works").touch()
-        for _ in range(2):    # until someone comes, every night
+        conf = self.here / "services/nginx/nginx.ssl.conf"
+        from_git = conf.read_bytes()
+        for repair in b"", b"# repaired by hand\n":    # reported every night
+            self.compose.write_bytes(before + repair)
+            conf.write_bytes(from_git + repair)
             out, log = self.update(expect=1)
             self.assertIn("WARNING", out)
             self.assertEqual(self.head(self.here), self.installed)
-            self.assertEqual(self.compose.read_bytes(), before)
+            self.assertEqual(self.compose.read_bytes(), before + repair)
         (self.stub / "no-version-works").unlink()
         out, log = self.update(expect=1)
         self.assertIn("Back on", out)
-        self.assertInstalled(self.installed)
         self.assertEqual(self.applied(log), ["apply auth-service"])
+        self.assertEqual(self.compose.read_bytes(), before + repair)
+        self.assertEqual(conf.read_bytes(), from_git + repair)
+        conf.write_bytes(from_git)
+        self.assertInstalled(self.installed)
+
+    def test_neither_version_answers_then_someone_installs_it(self):
+        self.bump("9.0.0")
+        commit = self.commit("auth-service 9.0.0")
+        (self.stub / "no-version-works").touch()
+        self.update(expect=1)
+        (self.stub / "no-version-works").unlink()
+        self.git("pull", "-q", "--ff-only", "origin", "master", cwd=self.here)
+        self.write(self.compose, (self.here / "docker-compose.yml.example").read_text(encoding="utf-8"))
+        out, log = self.update()
+        self.assertIn("Up to date", out)
+        self.assertInstalled(commit, f"{AUTH}:9.0.0")
+        self.assertEqual(self.applied(log), [])
+
+    def test_docker_that_hangs(self):
+        before = self.compose.read_bytes()
+        (self.developer / "services/nginx/conf.d/remove_csp.conf").unlink()
+        for version, what in ("9.0.0", "apply.sh auth"), ("9.0.1", "force-recreate"):
+            with self.subTest(what):
+                self.bump(version)
+                self.commit(f"auth-service {version}")
+                self.write(self.stub / "hangs", what)
+                out, _ = self.update(expect=1)
+                self.assertFalse((self.stub / "hangs").exists())
+                self.assertIn("Back on", out)
+                self.assertInstalled(self.installed)
+                self.assertEqual(self.compose.read_bytes(), before)
 
     def test_going_back_drops_what_the_version_added(self):
         self.write(self.developer / "services/nginx/conf.d/new.conf", "# x\n")
@@ -594,6 +688,39 @@ class AutoUpdate(unittest.TestCase):
         self.assertInstalled(commit, f"{AUTH}:9.0.0")
         self.assertEqual(self.applied(log), ["apply auth-service"])
 
+    def test_power_cut_then_check(self):
+        self.bump("9.0.0")
+        self.commit("auth-service 9.0.0")
+        self.cut_the_power()
+        before = self.compose.read_bytes()
+        out, log = self.update("--check")
+        self.assertIn("the next run finishes it", out)
+        self.assertEqual(self.compose.read_bytes(), before)
+        self.assertEqual(self.applied(log), [])
+        self.assertTrue((self.here / "data/auto-update/installing").exists())
+
+    def test_power_cut_while_git_was_writing(self):
+        self.write_in("services/nginx/conf.d/new.conf", "# x\n")
+        self.bump("9.0.0")
+        commit = self.commit("auth-service 9.0.0")
+        self.cut_the_power()
+        # The branch has not moved yet, some files have, one is empty.
+        self.git("update-ref", "refs/heads/master", self.installed, cwd=self.here)
+        self.git("read-tree", self.installed, cwd=self.here)
+        self.write(self.here / "services/nginx/nginx.ssl.conf", "")
+        for lock in "index.lock", "HEAD.lock", "refs/heads/master.lock":
+            (self.here / ".git" / lock).touch()
+        self.update()
+        self.assertInstalled(commit, f"{AUTH}:9.0.0")
+
+    def test_power_cut_while_a_compose_file_was_being_written(self):
+        self.bump("9.0.0")
+        commit = self.commit("auth-service 9.0.0")
+        self.cut_the_power()
+        self.write(self.compose, "NOT-YAML")
+        self.update()
+        self.assertInstalled(commit, f"{AUTH}:9.0.0", f"{NGINX}:{self.nginx}")
+
     def test_power_cut_then_the_version_does_not_work(self):
         before = self.compose.read_bytes()
         self.bump("9.0.0")
@@ -603,6 +730,23 @@ class AutoUpdate(unittest.TestCase):
         self.update(expect=1)
         self.assertInstalled(self.installed)
         self.assertEqual(self.compose.read_bytes(), before)
+
+    def test_power_cut_as_it_goes_back(self):
+        before = self.compose.read_bytes()
+        self.edit("services/nginx/nginx.ssl.conf", "upstream orthanc {", "# DOES-NOT-WORK\nupstream orthanc {")
+        self.bump("9.0.0")
+        self.commit("auth-service 9.0.0")
+        self.cut_the_power("power-cut-going-back")
+        # Going back does not need the version that does not work.
+        (self.stub / "here").write_text(f"{AUTH}:{self.auth}\n")
+        (self.stub / "published").write_text("")
+        out, _ = self.update(expect=1)
+        self.assertIn("Back on", out)
+        self.assertEqual(self.compose.read_bytes(), before)
+        # The next night: not a second try.
+        out, log = self.update()
+        self.assertIn("set aside", out)
+        self.assertUntouched(log, before)
 
     def test_power_cut_then_someone_took_over(self):
         self.bump("9.0.0")
@@ -616,10 +760,11 @@ class AutoUpdate(unittest.TestCase):
         self.assertInstalled(by_hand)
         self.assertEqual(self.applied(log), [])
 
-    def cut_the_power(self):
-        """Stops the script dead while it puts the new version into service."""
-        (self.stub / "power-cut").touch()
-        run(SH, "scripts/auto-update.sh", cwd=self.here, env=self.env, check=False)
+    def cut_the_power(self, when="power-cut"):
+        """Stops the script dead, by default while it puts the version into service."""
+        (self.stub / when).touch()
+        run(SH, "scripts/auto-update.sh", cwd=self.here, env=self.env, check=False, start_new_session=True)
+        self.assertFalse((self.stub / when).exists())
         self.assertTrue((self.here / "data/auto-update/installing").exists())
 
 

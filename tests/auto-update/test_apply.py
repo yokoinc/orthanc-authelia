@@ -22,6 +22,10 @@ case "$*" in
     "exec orthanc-auth-service python "*)    # starting: answers the third time
         echo >> "$STUB/asked"
         [ ! -e "$STUB/auth-service-is-down" ] && [ "$(wc -l < "$STUB/asked")" -ge 3 ] ;;
+    "exec orthanc-authelia authelia validate-config "*) [ ! -e "$STUB/authelia-is-wrong" ] ;;
+    "exec orthanc-nginx nginx -t")
+        [ ! -e "$STUB/volview-is-stopped" ] ||
+            { echo 'nginx: [emerg] host not found in upstream "volview:80"'; echo 'test failed'; exit 1; } ;;
     "logs "*) cat "$STUB/nginx-errors" 2>/dev/null ;;
     "exec "* | "inspect "* | "compose up "* | "restart "*) ;;
     *) echo "unexpected: docker $*" >&2; exit 64 ;;
@@ -97,9 +101,19 @@ class Apply(unittest.TestCase):
         self.apply("auth-service", expect=1)
         self.apply("--check", expect=1)
 
+    def test_check_sees_what_a_restart_would_reveal(self):
+        for problem in "authelia-is-wrong", "volview-is-stopped":
+            with self.subTest(problem):
+                (self.stub / problem).touch()
+                self.apply("--check", expect=1)
+                (self.stub / problem).unlink()
+
     def test_check_touches_nothing(self):
         log = self.apply("--check")
-        self.assertFalse([line for line in log if line.split()[1] in ("compose", "restart", "exec")], log)
+        self.assertFalse([line for line in log if line.split()[1] in ("compose", "restart")], log)
+        self.assertEqual([line for line in log if line.startswith("docker exec")], [
+            "docker exec orthanc-authelia authelia validate-config --config /config/configuration.yml",
+            "docker exec orthanc-nginx nginx -t"])
 
 
 if __name__ == "__main__":

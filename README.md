@@ -339,8 +339,9 @@ versions in it are changed by hand.
 
 ```bash
 git pull --ff-only
-# In docker-compose.yml, take the auth-service image tag and IMAGE_VERSION
-# from docker-compose.yml.example, then:
+# In docker-compose.yml, or docker-compose.override.yml if it sets them (it
+# wins), take the auth-service image tag and IMAGE_VERSION from
+# docker-compose.yml.example, then:
 docker compose pull auth-service
 sh scripts/apply.sh auth-service
 ```
