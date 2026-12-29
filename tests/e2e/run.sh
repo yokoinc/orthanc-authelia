@@ -57,9 +57,19 @@ export E2E_EMAIL=admin-e2e@example.org
 E2E_PASSWORD=$(openssl rand -hex 12)
 export E2E_PASSWORD
 
+host_of() { printf '%s' "$1" | sed -E 's#^https://([^:/]+).*#\1#'; }
+HOST=$(host_of "$E2E_URL")
+NEW_HOST=$(host_of "$E2E_NEW_URL")
+
 # Playwright, pinned, with the host's network: *.localhost reaches the stack.
+# --add-host: Chromium maps *.localhost by itself (--host-resolver-rules in the
+# scripts), but page.request asks the system, and the GitHub runner does not
+# always know these names: "getaddrinfo ENOTFOUND pacs.localhost" on 2026-12-13,
+# on a commit that passed when re-run, and again on 2026-12-27.
 in_browser() {
-    docker run --rm --network host -e GITHUB_ACTIONS -e E2E_URL -e E2E_NEW_URL -e E2E_EMAIL \
+    docker run --rm --network host \
+        --add-host "$HOST:127.0.0.1" --add-host "$NEW_HOST:127.0.0.1" \
+        -e GITHUB_ACTIONS -e E2E_URL -e E2E_NEW_URL -e E2E_EMAIL \
         -e E2E_PASSWORD -v "$PWD/tests/e2e:/e2e:ro" "$PLAYWRIGHT_IMAGE" \
         sh -c "pip install -q --disable-pip-version-check --root-user-action=ignore playwright==1.49.1 pydicom==3.0.1 && python $*"
 }
@@ -67,7 +77,6 @@ step "bootstrap.sh, public address $E2E_URL"
 BOOTSTRAP_PUBLIC_URL=$E2E_URL BOOTSTRAP_NO_START=1 ./bootstrap.sh < /dev/null
 
 export E2E_SSL=${E2E_SSL:-selfsigned}
-HOST=$(printf '%s' "$E2E_URL" | sed -E 's#^https://([^:/]+).*#\1#')
 if [ "$E2E_SSL" = custom ]; then
     step "own certificate (SSL_MODE=custom), issued by a throwaway CA for $HOST"
     openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/e2e-ca.key -out /tmp/e2e-ca.pem \
@@ -106,7 +115,7 @@ else
     echo "$issuer" | grep -q "Auto-Generated"
 fi
 
-step "browser run (wizard, sign-in, panel, DICOM, OHIF, OE2)"
+step "browser run (wizard, sign-in, panel, DICOM, OHIF, VolView, OE2)"
 in_browser /e2e/browser.py
 
 step "nightly backup script"

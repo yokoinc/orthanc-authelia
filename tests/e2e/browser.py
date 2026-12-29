@@ -1,9 +1,9 @@
 """End-to-end run of a fresh installation, in Chromium.
 
 Setup wizard -> Authelia sign-in -> admin panel (every tab, a write, per-browser
-language) -> DICOM upload -> DICOMweb query and frame -> OHIF viewer -> Orthanc
-Explorer 2 menu -> share page. Prints one line per check and exits non-zero if
-any failed.
+language) -> DICOM upload -> DICOMweb query and frame -> OHIF viewer -> study ZIP
+and VolView -> Orthanc Explorer 2 menu -> share page and link. Prints one line per
+check and exits non-zero if any failed.
 
 Run by tests/e2e/run.sh inside the Playwright image, network host:
     python browser.py            (E2E_URL defaults to https://pacs.localhost:30443)
@@ -14,10 +14,13 @@ import re
 import secrets
 import string
 import sys
+import zipfile
+from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 from pydicom.dataset import Dataset, FileMetaDataset
-from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
+from pydicom.uid import (ExplicitVRLittleEndian, KeyObjectSelectionDocumentStorage,
+                         SecondaryCaptureImageStorage, generate_uid)
 
 URL = os.environ.get("E2E_URL", "https://pacs.localhost:30443")
 PASSWORD = os.environ.get("E2E_PASSWORD") or "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(20))
@@ -61,6 +64,42 @@ def dicom_bytes():
     buf = io.BytesIO()
     ds.save_as(buf, enforce_file_format=True)
     return buf.getvalue(), ds.StudyInstanceUID, ds.SeriesInstanceUID, ds.SOPInstanceUID
+
+
+def key_object_bytes(study):
+    """A key object note in the same study: a series without pixels."""
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = KeyObjectSelectionDocumentStorage
+    meta.MediaStorageSOPInstanceUID = generate_uid()
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = Dataset()
+    ds.file_meta = meta
+    ds.SOPClassUID = KeyObjectSelectionDocumentStorage
+    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+    ds.StudyInstanceUID, ds.SeriesInstanceUID = study, generate_uid()
+    ds.PatientName, ds.PatientID = "E2E^Test", "E2E0001"
+    ds.StudyDate, ds.Modality, ds.StudyDescription = "20260919", "KO", "End-to-end test"
+    ds.SeriesNumber, ds.InstanceNumber = 2, 1
+    buf = io.BytesIO()
+    ds.save_as(buf, enforce_file_format=True)
+    return buf.getvalue()
+
+
+def new_token(page, kind, study, orthanc_study):
+    """What Orthanc Explorer 2 asks for before it opens, downloads or shares."""
+    r = page.request.put(f"{URL}/auth/tokens/{kind}", data={
+        "Id": "e2e", "ValidityDuration": 3600,
+        "Resources": [{"DicomUid": study, "OrthancId": orthanc_study, "Level": "study"}]})
+    return r.json() if r.ok else {"Token": f"HTTP {r.status}", "Url": f"HTTP {r.status}"}
+
+
+def files_in_zip(response):
+    """Number of files in the ZIP a request returned, 0 when it is not one."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(response.body())) as archive:
+            return sum(not i.is_dir() for i in archive.infolist())
+    except zipfile.BadZipFile:
+        return 0
 
 
 def watch_errors(page, allowed):
@@ -171,6 +210,7 @@ with sync_playwright() as p:
     data, study, series, instance = dicom_bytes()
     r = page.request.post(URL + "/instances", data=data, headers={"Content-Type": "application/dicom"})
     check("upload through the signed-in session", r.status == 200, f"HTTP {r.status}")
+    orthanc_study = r.json().get("ParentStudy", "") if r.status == 200 else ""
     r = page.request.get(URL + "/dicom-web/studies?PatientID=E2E0001", headers={"Accept": "application/dicom+json"})
     found = r.status == 200 and study in r.text()
     check("the study is listed by DICOMweb (QIDO)", found, f"HTTP {r.status}")
@@ -190,6 +230,33 @@ with sync_playwright() as p:
     check("OHIF shows no error banner", "An error occurred" not in viewer.content())
     viewer.close()
 
+    # The two used to share one address: the ZIP lost every series without
+    # pixels, silently, because VolView cannot read them.
+    print("-- study ZIP and VolView, with a series without pixels in the study")
+    r = page.request.post(URL + "/instances", data=key_object_bytes(study), headers={"Content-Type": "application/dicom"})
+    check("a key object note joins the study",
+          r.status == 200 and r.json().get("ParentStudy") == orthanc_study, f"HTTP {r.status}")
+    token = new_token(page, "download-instant-link", study, orthanc_study)["Token"]
+    r = page.request.get(f"{URL}/studies/{orthanc_study}/archive?token={token}")
+    check("Explorer 2's ZIP holds the whole study", r.status == 200 and files_in_zip(r) == 2,
+          f"HTTP {r.status}, {files_in_zip(r)} file(s)")
+    r = page.request.get(f"{URL}/studies/{orthanc_study}/archive/volview")
+    check("VolView's archive holds the images only", r.status == 200 and files_in_zip(r) == 1,
+          f"HTTP {r.status}, {files_in_zip(r)} file(s)")
+    # The link as Explorer 2 builds it, then the archive VolView goes and loads.
+    token = new_token(page, "viewer-instant-link", study, orthanc_study)["Token"]
+    volview = ctx.new_page()
+    try:
+        with volview.expect_response(lambda resp: urlsplit(resp.url).path.startswith("/studies/"), timeout=60000) as loaded:
+            volview.goto(f"{URL}/volview/index.html?names=[archive.zip]"
+                         f"&urls=[../studies/{orthanc_study}/archive]&token={token}")
+        path, status = urlsplit(loaded.value.url).path, loaded.value.status
+    except Exception as err:  # noqa: BLE001 -- reported as a failed check
+        path, status = str(err)[:200], None
+    check("Explorer 2's VolView link loads that archive",
+          path == f"/studies/{orthanc_study}/archive/volview" and status == 200, f"{status} {path}")
+    volview.close()
+
     print("-- Orthanc Explorer 2 and shares (en, from the panel choice)")
     page.goto(URL + "/ui/app/")
     page.wait_for_selector("#admin-injected", timeout=30000)
@@ -208,6 +275,9 @@ with sync_playwright() as p:
     page.goto(URL + "/auth/tokens/manage")
     page.wait_for_load_state("networkidle")
     check("share page", SHARES_TITLE["en"] in page.title(), page.title())
+    link = new_token(page, "ohif-viewer-publication", study, orthanc_study)["Url"]
+    check("a share link is on the public address, port included", link.startswith(URL + "/share/?token="),
+          link.split("token=")[0])
     check("no JavaScript or console error", not errors, " | ".join(errors[:4]))
     check("no JavaScript error in OHIF", not [e for e in viewer_errors if e.startswith("JS")],
           " | ".join(viewer_errors[:3]))
