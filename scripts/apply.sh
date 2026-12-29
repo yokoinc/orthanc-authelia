@@ -26,6 +26,7 @@
 #   scripts/apply.sh                 recreates what changed, then refreshes nginx
 #   scripts/apply.sh authelia        same, limited to one service
 #   scripts/apply.sh ohif orthanc    same, several services
+#   scripts/apply.sh --check         only the checks at the end, touches nothing
 #
 # --no-build is always passed: auth-service carries `pull_policy: build` and
 # would otherwise be rebuilt from the local sources, replacing the image in
@@ -35,6 +36,8 @@
 set -eu
 PATH=/usr/local/bin:$PATH
 cd "$(dirname "$0")/.."
+
+if [ "${1:-}" != --check ]; then
 
 # ---------------------------------------------------------------------------
 # Safeguard: never (re)start Authelia on an invalid configuration
@@ -156,11 +159,22 @@ if docker ps --format '{{.Names}}' | grep -qx orthanc-authelia \
     done
 fi
 
+# nginx asks auth-service about every share link and every admin page: it comes
+# back once auth-service answers, a few seconds after it was recreated.
+for _ in $(seq 30); do
+    docker exec orthanc-auth-service python -c \
+        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)" \
+        >/dev/null 2>&1 && break
+    sleep 2
+done
+
 # Always, unconditionally. Restarting nginx costs two seconds, forgetting to do
 # it costs a silent authentication outage.
 echo "== Refreshing the addresses seen by nginx =="
 docker restart orthanc-nginx >/dev/null
 sleep 6
+
+fi    # --check
 
 echo "== Verification =="
 docker ps --filter name=orthanc- --format '   {{.Names}} | {{.Status}}'
@@ -188,15 +202,19 @@ else
     # line, without ever comparing the two, and always exited successfully. An
     # /auth/ at 502 was shown next to "expected 200" and the deployment looked
     # successful -- you had to read it yourself, every time.
-    for paire in "/auth/:200" "/api/state:200" "/ui/app/:302" "/ohif/:302"; do
+    #
+    # The first four are answered by Authelia. The last two go further: OHIF's
+    # own file, and a false share link, which auth-service has to refuse.
+    for paire in "/auth/:200" "/api/state:200" "/ui/app/:302" "/ohif/:302" \
+                 "/ohif/app-config.js:200" "/dicom-web/studies?token=check:403"; do
         route=${paire%:*}
         attendu=${paire##*:}
         code=$(curl -sk -o /dev/null -w '%{http_code}' -H "Host: $DOMAINE" \
-               "https://localhost:${PORT_HTTPS}$route" 2>/dev/null || echo '000')
+               "https://localhost:${PORT_HTTPS}$route" 2>/dev/null || true)
         if [ "$code" = "$attendu" ]; then
-            printf '   %-14s %s\n' "$route" "$code"
+            printf '   %-30s %s\n' "$route" "$code"
         else
-            printf '   %-14s %s   <-- EXPECTED %s\n' "$route" "$code" "$attendu"
+            printf '   %-30s %s   <-- EXPECTED %s\n' "$route" "$code" "$attendu"
             ECHECS=$((ECHECS + 1))
         fi
     done
@@ -235,11 +253,15 @@ echo "   --- nginx errors over the last minute ---"
 # in upstream", which this filter did not see: it showed 0 and announced
 # well-resolved upstreams while the stack was down.
 MOTIFS='Connection refused|host not found in upstream|no live upstreams|upstream timed out|\[emerg\]|\[alert\]'
-ERREURS=$(docker logs --since 60s orthanc-nginx 2>&1 | grep -cE "$MOTIFS" || true)
+# Only since its last start: before, it was talking to other containers.
+DEMARRAGE='^Starting nginx configuration'
+LIGNES=$(docker logs --since 60s orthanc-nginx 2>&1 | grep -E "$DEMARRAGE|$MOTIFS" |
+         awk -v start="$DEMARRAGE" '$0 ~ start { kept = ""; next } { kept = kept $0 "\n" } END { printf "%s", kept }')
+ERREURS=$(printf '%s' "$LIGNES" | grep -c . || true)
 echo "   $ERREURS"
 if [ "$ERREURS" -gt 0 ]; then
     echo "   ^ unreachable upstream or rejected configuration -- excerpt:"
-    docker logs --since 60s orthanc-nginx 2>&1 | grep -E "$MOTIFS" | tail -3 | sed 's/^/     /'
+    echo "$LIGNES" | tail -3 | sed 's/^/     /'
     ECHECS=$((ECHECS + 1))
 else
     echo "   (0 = no unreachable upstream, no configuration error)"
