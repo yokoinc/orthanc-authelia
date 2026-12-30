@@ -194,7 +194,10 @@ main() {
         say "NOT UPDATED: to be run by the user who owns $PWD, not by $(id -un)."; exit 1
     fi
     if [ -z "$CHECK" ]; then
-        if ! (umask 077; mkdir -p "$STATE") || [ ! -w "$STATE" ]; then
+        # chmod, not umask: on a Synology share, a new directory takes the
+        # rights of its parent. The compose files are copied into this one.
+        mkdir -p "$STATE" && chmod 700 "$STATE" 2>/dev/null
+        if [ ! -w "$STATE" ]; then
             say "NOT UPDATED: $(id -un) cannot write in $PWD/$STATE."; exit 1
         fi
         if command -v flock >/dev/null 2>&1; then

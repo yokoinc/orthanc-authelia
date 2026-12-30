@@ -499,6 +499,14 @@ class AutoUpdate(unittest.TestCase):
         self.assertUntouched(log, before)
 
     @unittest.skipUnless(fcntl and shutil.which("flock"), "no flock here")
+    def test_its_directory_is_private(self):
+        # As a Synology share creates it, whatever the umask.
+        state = self.here / "data/auto-update"
+        state.mkdir(parents=True)
+        state.chmod(0o777)
+        self.update()
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+
     def test_one_run_at_a_time(self):
         before = self.compose.read_bytes()
         self.bump("9.0.0")
