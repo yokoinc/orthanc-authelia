@@ -23,6 +23,7 @@ case "$*" in
         echo >> "$STUB/asked"
         [ ! -e "$STUB/auth-service-is-down" ] && [ "$(wc -l < "$STUB/asked")" -ge 3 ] ;;
     "exec orthanc-authelia authelia validate-config "*) [ ! -e "$STUB/authelia-is-wrong" ] ;;
+    "exec orthanc-ohif sh "*) [ -e "$STUB/ohif-is-behind" ] ;;
     "exec orthanc-nginx nginx -t")
         [ ! -e "$STUB/volview-is-stopped" ] ||
             { echo 'nginx: [emerg] host not found in upstream "volview:80"'; echo 'test failed'; exit 1; } ;;
@@ -76,6 +77,13 @@ class Apply(unittest.TestCase):
         self.assertEqual(len(asked), 3)
         self.assertLess(log.index("docker compose up -d --no-deps --no-build auth-service"), asked[0])
         self.assertLess(asked[-1], log.index("docker restart orthanc-nginx"))
+
+    def test_ohif_comes_back_with_its_new_configuration(self):
+        self.assertNotIn("docker restart orthanc-ohif", self.apply())
+        (self.stub / "log").unlink()
+        (self.stub / "ohif-is-behind").touch()
+        log = self.apply()
+        self.assertLess(log.index("docker restart orthanc-ohif"), log.index("docker restart orthanc-nginx"))
 
     def test_errors_from_before_the_restart_do_not_count(self):
         before = int(time.time())

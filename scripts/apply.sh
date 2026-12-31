@@ -37,6 +37,12 @@ set -eu
 PATH=/usr/local/bin:$PATH
 cd "$(dirname "$0")/.."
 
+# Git Bash, on Windows, turns /config/... into C:/Program Files/Git/config/...
+# before docker sees it: Authelia's configuration was declared invalid, and
+# nothing was ever applied.
+WINDOWS=''
+case $(uname -s) in MINGW* | MSYS*) WINDOWS=1; export MSYS_NO_PATHCONV=1 ;; esac
+
 # ---------------------------------------------------------------------------
 # Safeguard: never (re)start Authelia on an invalid configuration
 # ---------------------------------------------------------------------------
@@ -107,8 +113,10 @@ fi
 #
 # Prints "container service destination host-inode container-inode" per
 # detached mount. The prefix is a parameter so the check can be tested on a
-# throwaway container.
+# throwaway container. Nothing to look for on Windows: Docker Desktop follows
+# the path, and the numbers never match there.
 detached_mounts() {
+    [ -z "$WINDOWS" ] || return 0
     prefix=$1
     for c in $(docker ps --format '{{.Names}}' | grep "^$prefix"); do
         service=$(docker inspect "$c" --format '{{index .Config.Labels "com.docker.compose.service"}}' 2>/dev/null)
@@ -159,6 +167,14 @@ if docker ps --format '{{.Names}}' | grep -qx orthanc-authelia \
     done
 fi
 
+# OHIF hands out a compressed copy of app-config.js, made when it starts. An edit
+# in place, or any change on Windows, detaches nothing and leaves the old copy.
+if docker exec orthanc-ohif sh -c 'cd /usr/share/nginx/html/ohif && [ -f app-config.js.gz ] &&
+       ! zcat app-config.js.gz | cmp -s - app-config.js' 2>/dev/null; then
+    echo "== OHIF configuration changed since OHIF started: restarting it =="
+    docker restart orthanc-ohif >/dev/null
+fi
+
 # nginx asks auth-service about every share link and every admin page: it comes
 # back once auth-service answers, a few seconds after it was recreated.
 for _ in $(seq 30); do
@@ -187,9 +203,9 @@ docker ps --filter name=orthanc- --format '   {{.Names}} | {{.Status}}'
 # The domain is read from .env, never hard-coded. nginx rewrites Host to DOMAIN
 # and Authelia refuses anything that does not match its cookie domain: testing
 # with a stale domain returns 403s that look like an outage, or worse,
-# reassuring 200s on the wrong target. The panel can change the domain (network
-# tab, it covers .env and the eleven occurrences in configuration.yml), so this
-# value moves without warning.
+# reassuring 200s on the wrong target. The panel can change the domain (Session
+# tab, it covers .env and configuration.yml), so this value moves without
+# warning.
 DOMAINE=$(grep -E '^DOMAIN=' .env 2>/dev/null | cut -d= -f2- | tr -d '\r')
 ECHECS=${MOUNT_FAILURES:-0}
 # The port the stack publishes (HTTPS_PORT in .env, 30443 when absent).
@@ -234,7 +250,7 @@ echo "   --- secrets ---"
 # session would become forgeable, without the slightest message.
 MANQUANTS=0
 for v in AUTHELIA_SESSION_SECRET AUTHELIA_STORAGE_ENCRYPTION_KEY AUTHELIA_JWT_SECRET AUTH_PASSWORD; do
-    val=$(grep -E "^${v}=" .env 2>/dev/null | cut -d= -f2- | tr -d '')
+    val=$(grep -E "^${v}=" .env 2>/dev/null | cut -d= -f2- | tr -d '\r')
     if [ -z "$val" ]; then
         echo "   $v: MISSING from .env"
         MANQUANTS=$((MANQUANTS + 1))
@@ -269,7 +285,7 @@ else
 fi
 
 # nginx looks its upstreams up when it starts. With one of them stopped since,
-# VolView for instance, it still runs, and would not come back.
+# OHIF for instance, it still runs, and would not come back.
 if ! essai=$(docker exec orthanc-nginx nginx -t 2>&1); then
     echo "   nginx would not start again: $(echo "$essai" | grep -m 1 emerg || echo "$essai" | tail -n 1)"
     ECHECS=$((ECHECS + 1))
