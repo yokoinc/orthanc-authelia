@@ -277,12 +277,17 @@ else
     # only scheme this stack serves.
     #
     # BOOTSTRAP_DOMAIN and BOOTSTRAP_HTTPS_PORT answer without a terminal (CI);
-    # BOOTSTRAP_PUBLIC_URL, kept for compatibility, fills both at once.
+    # BOOTSTRAP_PUBLIC_URL, kept for compatibility, fills both at once. When its
+    # port, 443 if it has none, is not BOOTSTRAP_HTTPS_PORT, a reverse proxy
+    # answers there.
     DOMAINE_DEFAUT="pacs.localhost"
     PORT_DEFAUT="30443"
+    PORT_PUBLIC=""
     if [[ -n ${BOOTSTRAP_PUBLIC_URL:-} ]]; then
         BOOTSTRAP_DOMAIN=${BOOTSTRAP_DOMAIN:-$(printf '%s' "$BOOTSTRAP_PUBLIC_URL" | sed -E 's#^https?://##; s#[:/].*$##')}
-        BOOTSTRAP_HTTPS_PORT=${BOOTSTRAP_HTTPS_PORT:-$(printf '%s' "$BOOTSTRAP_PUBLIC_URL" | sed -nE 's#^https?://[^/:]+:([0-9]+).*#\1#p')}
+        PORT_PUBLIC=$(printf '%s' "$BOOTSTRAP_PUBLIC_URL" | sed -nE 's#^https?://[^/:]+:([0-9]+).*#\1#p')
+        BOOTSTRAP_HTTPS_PORT=${BOOTSTRAP_HTTPS_PORT:-$PORT_PUBLIC}
+        PORT_PUBLIC=${PORT_PUBLIC:-443}
     fi
 
     DOMAIN_SAISI=${BOOTSTRAP_DOMAIN:-}
@@ -377,6 +382,8 @@ else
     if [[ -n $TUNNEL_TOKEN_VALUE ]]; then
         HTTPS_PORT_VALUE=${BOOTSTRAP_HTTPS_PORT:-30443}
         PUBLIC_URL_VALUE="https://${DOMAIN_SAISI}"
+        # No tunnel leads to a local name: this machine answers it, on its port.
+        [[ $DOMAIN_SAISI == *.localhost && $HTTPS_PORT_VALUE != 443 ]] && PUBLIC_URL_VALUE+=":${HTTPS_PORT_VALUE}"
     else
         HTTPS_PORT_VALUE=${BOOTSTRAP_HTTPS_PORT:-}
         if [[ -z $HTTPS_PORT_VALUE && -t 0 ]]; then
@@ -387,11 +394,23 @@ else
             read -r HTTPS_PORT_VALUE || true
         fi
         HTTPS_PORT_VALUE=$(printf '%s' "${HTTPS_PORT_VALUE:-$PORT_DEFAUT}" | tr -d '[:space:]')
-        if [[ $HTTPS_PORT_VALUE == 443 ]]; then
-            PUBLIC_URL_VALUE="https://${DOMAIN_SAISI}"
-        else
-            PUBLIC_URL_VALUE="https://${DOMAIN_SAISI}:${HTTPS_PORT_VALUE}"
+
+        # 4. A reverse proxy: people type its address, which has no port, and it
+        #    calls this machine on the port above. Written with that port, the
+        #    public address sent the sign-in page and every share link to a port
+        #    they cannot reach. Nothing to ask for 443 or for a local name.
+        [[ $DOMAIN_SAISI == *.localhost ]] && PORT_PUBLIC=$HTTPS_PORT_VALUE
+        if [[ -z $PORT_PUBLIC && $HTTPS_PORT_VALUE != 443 && -t 0 ]]; then
+            printf "\n  4. Is this PACS behind a reverse proxy (Synology, Nginx Proxy Manager,\n"
+            printf "     Traefik...), which answers on https://%s and passes the\n" "$DOMAIN_SAISI"
+            printf "     requests on to port %s of this machine?\n" "$HTTPS_PORT_VALUE"
+            printf "     [y/N] > "
+            read -r REPONSE_PROXY || true
+            [[ ${REPONSE_PROXY:-} == [yYoO]* ]] && PORT_PUBLIC=443
         fi
+        PORT_PUBLIC=${PORT_PUBLIC:-$HTTPS_PORT_VALUE}
+        PUBLIC_URL_VALUE="https://${DOMAIN_SAISI}"
+        [[ $PORT_PUBLIC != 443 ]] && PUBLIC_URL_VALUE+=":${PORT_PUBLIC}"
     fi
     if [[ ! $HTTPS_PORT_VALUE =~ ^[0-9]+$ ]] || (( HTTPS_PORT_VALUE < 1 || HTTPS_PORT_VALUE > 65535 )); then
         err "'$HTTPS_PORT_VALUE' is not a port number (1-65535)."
@@ -407,7 +426,14 @@ else
     # Each fails in its own way -- nothing resolves, the browser times out,
     # every visitor gets a warning -- so they are named here rather than met
     # one at a time.
-    if [[ $DOMAIN_SAISI != *.localhost && -z $TUNNEL_TOKEN_VALUE ]]; then
+    if [[ -z $TUNNEL_TOKEN_VALUE && $PORT_PUBLIC != "$HTTPS_PORT_VALUE" ]]; then
+        printf "\n  On the reverse proxy, which holds the certificate of %s:\n" "$DOMAIN_SAISI"
+        printf "    - send requests to https://<this machine>:%s, without checking the\n" "$HTTPS_PORT_VALUE"
+        printf "      certificate it answers with (self-signed);\n"
+        printf "    - pass the Host header on as received;\n"
+        printf "    - accept large uploads and wait 15 minutes for an answer: an archive\n"
+        printf "      for VolView is prepared before it is sent.\n"
+    elif [[ $DOMAIN_SAISI != *.localhost && -z $TUNNEL_TOKEN_VALUE ]]; then
         printf "\n  %s is not a local name. Outside this script you still need:\n" "$DOMAIN_SAISI"
         printf "    - a DNS record pointing %s at this connection;\n" "$DOMAIN_SAISI"
         printf "    - port %s reaching this machine (router), or a Cloudflare tunnel;\n" "$HTTPS_PORT_VALUE"
@@ -441,7 +467,8 @@ else
         ok "  HTTPS nginx:443, No TLS Verify on (see docs/CLOUDFLARE_TUNNEL.md)"
         if [[ $PUBLIC_URL_VALUE == *localhost* ]]; then
             warn "The public address is still ${PUBLIC_URL_VALUE}: set the tunnel's"
-            warn "hostname in the admin panel, network tab, or sign-in will fail."
+            warn "hostname in the admin panel (Session tab, Public address), or"
+            warn "sign-in will fail."
         fi
     fi
 fi
