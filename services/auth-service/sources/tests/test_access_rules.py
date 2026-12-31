@@ -20,6 +20,7 @@ from pathlib import Path
 
 import fakeredis
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 import admin_module
@@ -83,19 +84,89 @@ def test_nginx_decides_every_identity_header(name, body):
     """A header nginx does not set goes through as the browser wrote it."""
     signed_in = "auth_request_set $groups" in body
     shared = "auth_request /_verify-share;" in body
-    for header in orthanc_setting("TokenHttpHeaders"):
+    # The plugin adds the last two by itself, for its StandardConfigurations.
+    for header in orthanc_setting("TokenHttpHeaders") + ["token", "Authorization"]:
         expected = '""'
         if signed_in and header == auth_service.GROUP_HEADER:
-            expected = "$groups"
+            # The administrators' group or none, where only they may read.
+            expected = "$groupe_admin" if "metrics" in name else "$groups"
         if shared and header == "auth-token":
             expected = "$arg_token"
         values = re.findall(rf'proxy_set_header\s+{re.escape(header)}\s+("[^"]*"|\S+);', body, re.I)
         assert values == [expected], header
 
 
+@pytest.mark.parametrize("groups, told", [
+    ("admin", "admin"), ("doctor,admin", "admin"), ("pacs-admins", "pacs-admins"),  # ADMIN_GROUP
+    ("doctor", ""), ("external", ""), ("external,team", ""), ("", ""),
+])
+def test_the_group_told_where_only_administrators_read(groups, told):
+    lines = re.search(r"map \$groups \$groupe_admin \{(.*?)\}", without_comments(NGINX / "nginx.ssl.conf"), re.S).group(1)
+    rules = re.findall(r'("[^"]*"|default)\s+("[^"]*"|\$groups);', lines)
+    value = next((v for k, v in rules if k != "default" and re.search(k.strip('"~'), groups)), dict(rules)["default"])
+    assert (groups if value == "$groups" else value.strip('"')) == told
+
+
+def test_no_cache_keeps_images():
+    """Cloudflare keeps what ends in .zip, unless told otherwise, and serves it to anyone."""
+    text = without_comments(NGINX / "nginx.ssl.conf")
+    assert ".zip" not in text
+    archive = next(body for name, body in ROUTES if "/series/" in name)
+    assert 'add_header Cache-Control "no-store" always;' in archive
+
+
 def test_the_group_header_is_one_orthanc_reads():
     assert auth_service.GROUP_HEADER in orthanc_setting("TokenHttpHeaders")
     assert auth_service.GROUP_HEADER not in orthanc_setting("TokenGetParameters")
+
+
+# ============================================================================
+# Authelia: who reaches what, before auth-service is asked
+# ============================================================================
+
+RULES = yaml.safe_load(
+    (REPO / "authelia-configuration.yml.example").read_text(encoding="utf-8")
+)["access_control"]["rules"]
+
+
+def authelia(group, address):
+    """The policy of the first rule that matches, as Authelia applies them."""
+    for rule in RULES:
+        if rule.get("subject", f"group:{group}") != f"group:{group}":
+            continue
+        if any(re.search(r, address) for r in rule.get("resources", [""])):
+            return rule["policy"]
+    return "deny"
+
+
+def test_every_access_rule_is_about_this_installation():
+    """bootstrap.sh fills the domain in: a rule on another name protects nothing."""
+    assert {rule["domain"] for rule in RULES} == {"${AUTHELIA_DOMAIN}"}
+
+
+@pytest.mark.parametrize("address, allowed", [
+    ("/ui/app/", ["admin", "doctor", "external"]),
+    # Asked for by Explorer 2 to open a viewer, to download, to share.
+    ("/auth/tokens/viewer-instant-link", ["admin", "doctor", "external"]),
+    ("/auth/tokens/download-instant-link", ["admin", "doctor", "external"]),
+    ("/auth/tokens/ohif-viewer-publication", ["admin", "doctor"]),
+    ("/auth/tokens/volview-viewer-publication", ["admin", "doctor"]),
+    # The list of shares, the panel, Orthanc's metrics.
+    ("/auth/tokens", ["admin"]),
+    ("/auth/tokens?a=viewer-instant-link", ["admin"]),
+    ("/auth/tokens/manage", ["admin"]),
+    ("/auth/tokens/expired", ["admin"]),
+    ("/auth/tokens/stats?type=a-publication", ["admin"]),
+    ("/auth/admin", ["admin"]),
+    ("/api/admin/users", ["admin"]),
+    ("/tools/metrics-prometheus", ["admin"]),
+    ("/tools/metrics-prometheus?a=1", ["admin"]),
+])
+def test_authelia_lets_each_group_do_its_work(address, allowed):
+    groups = ["admin", "doctor", "external"]
+    assert [g for g in groups if authelia(g, address) == "one_factor"] == allowed
+    # "bypass" would let anyone in, without an account.
+    assert all(authelia(g, address) == "deny" for g in groups if g not in allowed)
 
 
 # ============================================================================
@@ -185,10 +256,9 @@ def test_the_services_own_identity_has_administrator_rights(client):
 @pytest.mark.parametrize("call, group", [
     (lambda: auth_service._orthanc_get("/x"), auth_service.ADMIN_GROUP),
     (lambda: auth_service._orthanc_post("/x", "y"), auth_service.ADMIN_GROUP),
-    (lambda: auth_service._archive_serie("x"), auth_service.ADMIN_GROUP),
     (lambda: auth_service._orthanc_json_au_nom_de("/x", "doctor"), "doctor"),
     (lambda: auth_service._archive_serie_au_nom_de("x", "doctor", io.BytesIO()), "doctor"),
-], ids=["read", "search", "series archive", "read for a user", "series archive for a user"])
+], ids=["read", "search", "read for a user", "series archive for a user"])
 def test_every_call_to_orthanc_says_who_is_asking(monkeypatch, call, group):
     """Without it Orthanc refuses, and patient names or VolView shares go missing."""
     sent = []
@@ -314,3 +384,35 @@ def test_an_expired_share_opens_nothing(client):
     late = auth_service.get_token(TOKEN) | {"expires_at": time.time() - 1}
     auth_service.redis_client.set(f"token:{TOKEN}", json.dumps(late))
     assert share_answer(client, "/dicom-web/studies/{study}/series") == 403
+
+
+INSTANT_LINKS = ["viewer-instant-link", "download-instant-link", "meddream-instant-link"]
+
+
+def ask_for_a_token(client, kind, groups, duration=200):
+    """What Explorer 2 sends, with the headers nginx adds."""
+    return client.put(f"/tokens/{kind}",
+                      json={"ValidityDuration": duration,
+                            "Resources": [{"DicomUid": STUDY, "OrthancId": "a", "Level": "study"}]},
+                      headers={"Remote-User": "j.dupont", "Remote-Groups": groups})
+
+
+@pytest.mark.parametrize("kind", INSTANT_LINKS)
+@pytest.mark.parametrize("groups, answer", [
+    ("admin", 200), ("doctor", 200), ("external", 200), ("staff,external", 200),
+    ("staff", 403), ("nonexternal", 403)])
+def test_every_account_may_open_and_download(client, kind, groups, answer):
+    """Explorer 2 asks for one of these tokens before it opens a viewer or a ZIP."""
+    assert ask_for_a_token(client, kind, groups).status_code == answer
+
+
+@pytest.mark.parametrize("groups, duration, lasts", [
+    ("external", 200, 200),
+    ("external", 0, 3600),  # 0: no limit
+    ("external", 30 * 86400, 3600),
+    ("doctor", 30 * 86400, 30 * 86400),
+])
+def test_an_account_that_may_not_share_gets_a_short_token(client, groups, duration, lasts):
+    r = ask_for_a_token(client, "viewer-instant-link", groups, duration)
+    token = auth_service.get_token(r.json()["Token"])
+    assert token["expires_at"] - time.time() == pytest.approx(lasts, abs=5)

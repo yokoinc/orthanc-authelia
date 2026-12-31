@@ -121,6 +121,24 @@ access_control:
         - "^/api/admin/.*$"
         - "^/auth/tokens.*$"
 
+    # What Explorer 2 asks for each time someone opens a viewer or downloads a
+    # study (-instant-link), or shares one (-publication). Doctors do all three,
+    # external accounts do not share. Without these two rules the refusal below
+    # catches them, and Explorer 2 opens nothing: found on 2026-12-31 on a new
+    # installation, where only administrators could open VolView. auth-service
+    # checks the group as well.
+    - domain: ${AUTHELIA_DOMAIN}
+      policy: one_factor
+      subject: "group:doctor"
+      resources:
+        - "^/auth/tokens/[a-z-]+-(instant-link|publication)$"
+
+    - domain: ${AUTHELIA_DOMAIN}
+      policy: one_factor
+      subject: "group:external"
+      resources:
+        - "^/auth/tokens/[a-z-]+-instant-link$"
+
     # EXPLICIT REFUSAL of the same paths for everyone else.
     #
     # Without this rule, the panel's protection rests on ONE barrier. Rules are
@@ -135,13 +153,12 @@ access_control:
     # regressed by comparing groups by substring. A single barrier on the
     # administration of a PACS is not enough.
     #
-    # This rule has NO subject: it catches everything the admin rule has not
-    # already taken. It must stay exactly here -- above the bypass, below the
-    # admin rule.
+    # This rule has NO subject: it catches everything the rules above have not
+    # already taken. It must stay exactly here -- above the bypass, below them.
     #
     # Checked afterwards, both ways: a doctor gets 403 from Authelia (and no
-    # longer from the panel) on /auth/admin, /api/admin/* and /auth/tokens*,
-    # while an administrator gets in normally.
+    # longer from the panel) on /auth/admin, /api/admin/* and the list of shares
+    # (/auth/tokens), while an administrator gets in normally.
     - domain: ${AUTHELIA_DOMAIN}
       policy: deny
       resources:
@@ -149,20 +166,20 @@ access_control:
         - "^/api/admin/.*$"
         - "^/auth/tokens.*$"
 
-    # Orthanc metrics: administrators only. Enforced here, in Authelia, and not
-    # in nginx: an `if` on $groups in nginx is evaluated before auth_request has
-    # set that variable, so it refused every user, administrators included.
-    # Anonymous -> 401 (sign-in), signed in but not admin -> 403.
-    - domain: pacs.localhost
+    # Orthanc metrics: administrators only. Anonymous -> 401 (sign-in), signed in
+    # but not admin -> 403. nginx applies the same rule on its side, by the group
+    # it announces to Orthanc.
+    # Authelia compares the address with its parameters: ?x=1 must match too.
+    - domain: ${AUTHELIA_DOMAIN}
       policy: one_factor
       subject: "group:admin"
       resources:
-        - "^/tools/metrics-prometheus$"
+        - "^/tools/metrics-prometheus([/?].*)?$"
 
-    - domain: pacs.localhost
+    - domain: ${AUTHELIA_DOMAIN}
       policy: deny
       resources:
-        - "^/tools/metrics-prometheus$"
+        - "^/tools/metrics-prometheus([/?].*)?$"
 
     # Authelia authentication pages - bypass authentication (must be accessible)
     - domain: ${AUTHELIA_DOMAIN}
@@ -248,8 +265,8 @@ session:
       # ${PUBLIC_URL} and not https://${AUTHELIA_DOMAIN}: a URL keeps its port,
       # a cookie domain never has one. Built on the domain alone, these two
       # addresses sent a local installation (port 30443) to 443, where nothing
-      # listens. The panel (network tab) replaces the full origin, port
-      # included, when the public address changes.
+      # listens. The panel (Session tab, Public address) replaces the full
+      # origin, port included, when the public address changes.
       authelia_url: ${PUBLIC_URL}/auth  # Authelia login URL
       default_redirection_url: ${PUBLIC_URL}/ui/app/  # Default redirect after login
       same_site: lax               # Cookie same-site policy

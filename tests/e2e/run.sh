@@ -73,6 +73,14 @@ in_browser() {
         -e E2E_PASSWORD -v "$PWD/tests/e2e:/e2e:ro" "$PLAYWRIGHT_IMAGE" \
         sh -c "pip install -q --disable-pip-version-check --root-user-action=ignore playwright==1.49.1 pydicom==3.0.1 && python $*"
 }
+step "bootstrap.sh behind a reverse proxy (in a copy): no port in the address"
+trial=$(mktemp -d)
+cp -r . "$trial/pacs"
+(cd "$trial/pacs" && BOOTSTRAP_PUBLIC_URL=https://pacs.example.org BOOTSTRAP_NO_START=1 ./bootstrap.sh < /dev/null > /dev/null)
+grep -x 'PUBLIC_URL=https://pacs.example.org' "$trial/pacs/.env"
+grep -x 'HTTPS_PORT=30443' "$trial/pacs/.env"
+grep 'authelia_url: https://pacs.example.org/auth ' "$trial/pacs/services/authelia/config/configuration.yml"
+
 step "bootstrap.sh, public address $E2E_URL"
 BOOTSTRAP_PUBLIC_URL=$E2E_URL BOOTSTRAP_NO_START=1 ./bootstrap.sh < /dev/null
 
@@ -115,7 +123,13 @@ else
     echo "$issuer" | grep -q "Auto-Generated"
 fi
 
-step "browser run (wizard, sign-in, panel, DICOM, OHIF, VolView, OE2)"
+step "http:// leads to https://, port 443"
+HTTP_PORT=$(grep -E '^HTTP_PORT=' .env | cut -d= -f2)
+to=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: $HOST" "http://127.0.0.1:$HTTP_PORT/ui/app/")
+echo "  $to"
+[ "$to" = "301 https://$HOST/ui/app/" ]
+
+step "browser run (wizard, sign-in, panel, DICOM, OHIF, VolView, OE2, doctor, shares)"
 in_browser /e2e/browser.py
 
 step "nightly backup script"
@@ -125,7 +139,19 @@ BACKUP_DIR="$dumps" sh scripts/backup-postgres.sh
 ls -la "$dumps"
 ls "$dumps"/orthanc-*.dump >/dev/null
 
-step "apply.sh"
+step "without the VolView service, as on installations older than it: nginx starts"
+docker compose rm -sf volview
+docker restart orthanc-nginx >/dev/null
+for _ in $(seq 20); do
+    code=$(curl -sk -o /dev/null -w '%{http_code}' \
+        --resolve "$HOST:$PORT:127.0.0.1" "$E2E_URL/ui/app/" || true)
+    [ "$code" = 302 ] && break
+    sleep 2
+done
+echo "  /ui/app/ -> $code"
+[ "$code" = 302 ]
+
+step "apply.sh (VolView is back)"
 sh scripts/apply.sh | tee /tmp/e2e-apply.log
 grep -q "Deployment verified" /tmp/e2e-apply.log
 

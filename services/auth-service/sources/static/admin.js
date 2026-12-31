@@ -703,7 +703,7 @@ document.getElementById('cf-form').addEventListener('submit', async (e) => {
 
 // ============ PUBLIC ADDRESS ============
 
-// Changing this domain touches .env and eleven places in Authelia's
+// Changing this domain touches .env and every access rule in Authelia's
 // configuration. Doing it by hand means getting all of them right: missing one
 // leaves Authelia answering 401 everywhere, sign-in page included, and nothing
 // in this interface can repair it any more.

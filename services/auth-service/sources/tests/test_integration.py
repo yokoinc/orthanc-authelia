@@ -1983,8 +1983,8 @@ class TestManualBackup:
 class TestPublicUrl:
     """Changing the public URL from the panel.
 
-    The domain appears once in .env and eleven times in configuration.yml --
-    every access_control rule plus the session cookie block. Getting one wrong
+    The domain appears in .env and all over configuration.yml -- every
+    access_control rule plus the session cookie block. Getting one wrong
     leaves Authelia answering 401 on everything, login page included, with
     nothing in the interface able to repair it. That is not a hypothesis: it
     happened, and it took hand-editing production YAML to undo.

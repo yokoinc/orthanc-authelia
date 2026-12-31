@@ -161,7 +161,7 @@ services:
   # =============================================================================
   
   auth-service:
-    image: ghcr.io/yokoinc/orthanc-auth-service:1.2.10
+    image: ghcr.io/yokoinc/orthanc-auth-service:1.2.11
     container_name: orthanc-auth-service
     restart: unless-stopped
     # /health already exists in the service; without a probe, nobody checked
@@ -187,11 +187,11 @@ services:
       - ./services/orthanc/config:/host/orthanc:rw
       - ./services/authelia/config:/host/authelia:rw
       - ./data/admin-backups:/host/backups:rw
-      # Changing the public URL from the panel. The domain lives in one line of
-      # .env and in eleven places in Authelia's configuration: every
-      # access_control rule, plus the session cookie block. Getting one wrong
-      # leaves Authelia answering 401 on everything, login page included --
-      # which is why the panel owns the change rather than a human editor.
+      # Changing the public URL from the panel. The domain lives in .env and
+      # all over Authelia's configuration: every access_control rule, plus the
+      # session cookie block. Getting one wrong leaves Authelia answering 401 on
+      # everything, login page included -- which is why the panel owns the
+      # change rather than a human editor.
       #
       # Mounted as a FILE, not through the project root: mounting the root
       # would give a web-facing service write access to docker-compose.yml and
@@ -237,8 +237,8 @@ services:
       - AUTH_PASSWORD=${AUTH_PASSWORD}
       - REDIS_HOST=redis
       # Semantic version shown in the token manager footer. Keep it in sync
-      # with the image tag above (1.2.10) on every bump.
-      - IMAGE_VERSION=1.2.10
+      # with the image tag above (1.2.11) on every bump.
+      - IMAGE_VERSION=1.2.11
       # Optional overrides (uncomment in .env if needed)
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - DEFAULT_TOKEN_MAX_USES=${DEFAULT_TOKEN_MAX_USES:-50}

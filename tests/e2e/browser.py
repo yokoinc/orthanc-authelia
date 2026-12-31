@@ -2,8 +2,9 @@
 
 Setup wizard -> Authelia sign-in -> admin panel (every tab, a write, per-browser
 language) -> DICOM upload -> DICOMweb query and frame -> OHIF viewer -> study ZIP
-and VolView -> Orthanc Explorer 2 menu -> share page and link -> the link opened
-without an account. Prints one line per check and exits non-zero if any failed.
+and VolView -> the same for a doctor and an external account -> Orthanc Explorer 2
+menu -> share page and links -> the links opened without an account. Prints one
+line per check and exits non-zero if any failed.
 
 Run by tests/e2e/run.sh inside the Playwright image, network host:
     python browser.py            (E2E_URL defaults to https://pacs.localhost:30443)
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 from pydicom.dataset import Dataset, FileMetaDataset
-from pydicom.uid import (ExplicitVRLittleEndian, KeyObjectSelectionDocumentStorage,
+from pydicom.uid import (EncapsulatedPDFStorage, ExplicitVRLittleEndian, KeyObjectSelectionDocumentStorage,
                          SecondaryCaptureImageStorage, generate_uid)
 
 URL = os.environ.get("E2E_URL", "https://pacs.localhost:30443")
@@ -66,20 +67,23 @@ def dicom_bytes():
     return buf.getvalue(), ds.StudyInstanceUID, ds.SeriesInstanceUID, ds.SOPInstanceUID
 
 
-def key_object_bytes(study):
-    """A key object note in the same study: a series without pixels."""
+def document_bytes(study, sop_class, modality, number):
+    """A document in the same study: a series without pixels."""
     meta = FileMetaDataset()
-    meta.MediaStorageSOPClassUID = KeyObjectSelectionDocumentStorage
+    meta.MediaStorageSOPClassUID = sop_class
     meta.MediaStorageSOPInstanceUID = generate_uid()
     meta.TransferSyntaxUID = ExplicitVRLittleEndian
     ds = Dataset()
     ds.file_meta = meta
-    ds.SOPClassUID = KeyObjectSelectionDocumentStorage
+    ds.SOPClassUID = sop_class
     ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
     ds.StudyInstanceUID, ds.SeriesInstanceUID = study, generate_uid()
     ds.PatientName, ds.PatientID = "E2E^Test", "E2E0001"
-    ds.StudyDate, ds.Modality, ds.StudyDescription = "20260919", "KO", "End-to-end test"
-    ds.SeriesNumber, ds.InstanceNumber = 2, 1
+    ds.StudyDate, ds.Modality, ds.StudyDescription = "20260919", modality, "End-to-end test"
+    ds.SeriesNumber, ds.InstanceNumber = number, 1
+    if sop_class == EncapsulatedPDFStorage:
+        ds.MIMETypeOfEncapsulatedDocument = "application/pdf"
+        ds.EncapsulatedDocument = b"%PDF-1.4\n%%EOF\n "
     buf = io.BytesIO()
     ds.save_as(buf, enforce_file_format=True)
     return buf.getvalue()
@@ -93,6 +97,55 @@ def new_token(page, kind, study, orthanc_study):
     return r.json() if r.ok else {"Token": f"HTTP {r.status}", "Url": f"HTTP {r.status}"}
 
 
+def explorer2_link(orthanc_study, token):
+    """Where Orthanc Explorer 2 sends someone who clicks on "Open in VolView"."""
+    return (f"{URL}/volview/index.html?names=[archive.zip]"
+            f"&urls=[../studies/{orthanc_study}/archive]&token={token}")
+
+
+def volview_loads(tab, address, email=None):
+    """Open VolView, signing in on the way if an account is given.
+
+    Returns the status and the address of the archive it goes and loads.
+    """
+    try:
+        with tab.expect_response(lambda r: urlsplit(r.url).path.endswith(("/archive/volview", "/share/archive")),
+                                 timeout=60000) as loaded:
+            tab.goto(address, wait_until="commit")  # a share redirects at once
+            if email:
+                sign_in(tab, email)
+        return f"{loaded.value.status} {urlsplit(loaded.value.url).path}"
+    except Exception as err:  # noqa: BLE001 -- reported as a failed check
+        return str(err)[:200]
+
+
+def ohif_draws(tab, study, instance):
+    """Open OHIF as Explorer 2 does, with a token that has run out.
+
+    It lasts 200 seconds and reading a study takes longer: the session has to be
+    enough. Returns what went wrong, nothing if all is well.
+    """
+    refused = []
+    tab.on("response", lambda r: refused.append(f"{r.status} {urlsplit(r.url).path}") if r.status in (401, 403) else None)
+    try:
+        # The canvas is there before the image is: wait for that one too.
+        with tab.expect_response(lambda r: f"/instances/{instance}/frames/" in r.url, timeout=60000) as image:
+            tab.goto(f"{URL}/ohif/viewer?StudyInstanceUIDs={study}&token=expired")
+        if image.value.status != 200:
+            refused.append(f"image: HTTP {image.value.status}")
+        tab.wait_for_selector("canvas", timeout=45000)
+        tab.wait_for_timeout(3000)
+    except Exception as err:  # noqa: BLE001 -- reported as a failed check
+        refused.append(str(err)[:200])
+    return " ".join(refused)
+
+
+def reads(tab, path):
+    """Does this account get what is at this address? A refusal is a web page."""
+    r = tab.request.get(URL + path)
+    return r.status == 200 and not r.headers.get("content-type", "").startswith("text/html")
+
+
 def files_in_zip(response):
     """Number of files in the ZIP a request returned, 0 when it is not one."""
     try:
@@ -100,6 +153,31 @@ def files_in_zip(response):
             return sum(not i.is_dir() for i in archive.infolist())
     except zipfile.BadZipFile:
         return 0
+
+
+def sign_in(page, email):
+    page.wait_for_selector("#username-textfield", timeout=30000)
+    page.fill("#username-textfield", email)
+    page.fill("#password-textfield", PASSWORD)
+    page.click("#sign-in-button")
+
+
+def create_account(page, email, name, group):
+    """From the form of the panel, already open. Returns whether it worked."""
+    # Authelia ignores a change of its user file that comes less than half a
+    # second after the one before, and does not come back to it: this account
+    # would not exist for it. Nobody is that fast by hand.
+    page.wait_for_timeout(1000)
+    page.fill("#add-user-form [name=email]", email)
+    page.fill("#add-user-form [name=displayname]", name)
+    page.fill("#add-user-form [name=password]", PASSWORD)
+    page.select_option("#add-user-form [name=groups]", group)
+    with page.expect_response(lambda r: r.url.endswith("/api/admin/users") and r.request.method == "POST",
+                              timeout=15000) as created:
+        page.click("#add-user-form button[type=submit]")
+    page.wait_for_function("email => document.querySelector('#users-table').innerText.includes(email)",
+                           arg=email, timeout=10000)
+    return created.value.ok
 
 
 def watch_errors(page, allowed):
@@ -143,10 +221,7 @@ with sync_playwright() as p:
     check("administrator created, setup finalised", True)
 
     print("-- Authelia sign-in")
-    page.wait_for_selector("#username-textfield", timeout=30000)
-    page.fill("#username-textfield", EMAIL)
-    page.fill("#password-textfield", PASSWORD)
-    page.click("#sign-in-button")
+    sign_in(page, EMAIL)
     page.wait_for_url(re.compile(r".*/auth/admin.*"), timeout=30000)
     page.wait_for_load_state("networkidle")
     check("sign-in with the e-mail address lands on the panel", "/auth/admin" in page.url)
@@ -190,6 +265,9 @@ with sync_playwright() as p:
     page.wait_for_function("!document.querySelector('#users-table').innerText.includes('doctor-e2e@example.org')",
                            timeout=10000)
     check("account deleted after confirmation", True)
+    for group in ("doctor", "external"):
+        check(f"account created in the group {group}",
+              create_account(page, f"{group}-e2e@example.org", f"{group} E2E", group))
 
     print("-- language chosen in the panel, for this browser only (en)")
     with page.expect_navigation(timeout=15000):
@@ -223,43 +301,66 @@ with sync_playwright() as p:
     check("Orthanc takes no identity from the browser", r.status == 200, f"HTTP {r.status}")
     viewer = ctx.new_page()
     viewer_errors = watch_errors(viewer, [])
-    viewer.goto(f"{URL}/ohif/viewer?StudyInstanceUIDs={study}")
-    try:
-        viewer.wait_for_selector("canvas", timeout=45000)
-        viewer.wait_for_timeout(3000)
-        drawn = True
-    except Exception:  # noqa: BLE001 -- reported as a failed check
-        drawn = False
-    check("OHIF opens the study and draws it", drawn)
+    wrong = ohif_draws(viewer, study, instance)
+    check("OHIF opens the study and draws it", not wrong, wrong)
     check("OHIF shows no error banner", "An error occurred" not in viewer.content())
     viewer.close()
 
     # The two used to share one address: the ZIP lost every series without
     # pixels, silently, because VolView cannot read them.
-    print("-- study ZIP and VolView, with a series without pixels in the study")
-    r = page.request.post(URL + "/instances", data=key_object_bytes(study), headers={"Content-Type": "application/dicom"})
-    check("a key object note joins the study",
-          r.status == 200 and r.json().get("ParentStudy") == orthanc_study, f"HTTP {r.status}")
+    print("-- study ZIP and VolView, with documents in the study")
+    images_series = page.request.get(f"{URL}/studies/{orthanc_study}").json().get("Series", [""])[0]
+    # A PDF says OT here, as a scanned page does: the modality is not enough.
+    for number, (sop_class, modality) in enumerate(((KeyObjectSelectionDocumentStorage, "KO"),
+                                                    (EncapsulatedPDFStorage, "OT")), start=2):
+        r = page.request.post(URL + "/instances", data=document_bytes(study, sop_class, modality, number),
+                              headers={"Content-Type": "application/dicom"})
+        check(f"{sop_class.name} joins the study",
+              r.status == 200 and r.json().get("ParentStudy") == orthanc_study, f"HTTP {r.status}")
     token = new_token(page, "download-instant-link", study, orthanc_study)["Token"]
     r = page.request.get(f"{URL}/studies/{orthanc_study}/archive?token={token}")
-    check("Explorer 2's ZIP holds the whole study", r.status == 200 and files_in_zip(r) == 2,
+    check("Explorer 2's ZIP holds the whole study", r.status == 200 and files_in_zip(r) == 3,
           f"HTTP {r.status}, {files_in_zip(r)} file(s)")
-    r = page.request.get(f"{URL}/studies/{orthanc_study}/archive/volview")
+    volview_archive = f"/studies/{orthanc_study}/archive/volview"
+    r = page.request.get(URL + volview_archive)
     check("VolView's archive holds the images only", r.status == 200 and files_in_zip(r) == 1,
           f"HTTP {r.status}, {files_in_zip(r)} file(s)")
+    r = page.request.get(f"{URL}/series/{images_series}/archive/volview")
+    check("VolView's archive of a single series", r.status == 200 and files_in_zip(r) == 1,
+          f"HTTP {r.status}, {files_in_zip(r)} file(s)")
+    check("which no cache may keep", r.headers.get("cache-control") == "no-store", str(r.headers.get("cache-control")))
     # The link as Explorer 2 builds it, then the archive VolView goes and loads.
     token = new_token(page, "viewer-instant-link", study, orthanc_study)["Token"]
     volview = ctx.new_page()
-    try:
-        with volview.expect_response(lambda resp: urlsplit(resp.url).path.startswith("/studies/"), timeout=60000) as loaded:
-            volview.goto(f"{URL}/volview/index.html?names=[archive.zip]"
-                         f"&urls=[../studies/{orthanc_study}/archive]&token={token}")
-        path, status = urlsplit(loaded.value.url).path, loaded.value.status
-    except Exception as err:  # noqa: BLE001 -- reported as a failed check
-        path, status = str(err)[:200], None
-    check("Explorer 2's VolView link loads that archive",
-          path == f"/studies/{orthanc_study}/archive/volview" and status == 200, f"{status} {path}")
+    loaded = volview_loads(volview, explorer2_link(orthanc_study, token))
+    check("Explorer 2's VolView link loads that archive", loaded == f"200 {volview_archive}", loaded)
     volview.close()
+    check("Orthanc's metrics, for an administrator", reads(page, "/tools/metrics-prometheus"))
+
+    # On a new installation, only administrators could do any of this: found on
+    # 2026-12-31, when every check here was made as an administrator.
+    print("-- the same as a doctor, then as an external account")
+    for group in ("doctor", "external"):
+        account = browser.new_context(ignore_https_errors=True, locale="en-US")
+        tab = account.new_page()
+        # The session expired while Explorer 2 was open.
+        loaded = volview_loads(tab, explorer2_link(orthanc_study, "expired"), email=f"{group}-e2e@example.org")
+        check(f"{group}: signing in leads to VolView, with the study", loaded == f"200 {volview_archive}", loaded)
+        wrong = ohif_draws(tab, study, instance)
+        check(f"{group}: OHIF opens the study and draws it", not wrong, wrong)
+        opening = new_token(tab, "viewer-instant-link", study, orthanc_study)["Token"]
+        token = new_token(tab, "download-instant-link", study, orthanc_study)["Token"]
+        r = tab.request.get(f"{URL}/studies/{orthanc_study}/archive?token={token}")
+        check(f"{group}: opens a viewer, downloads the study",
+              not opening.startswith("HTTP") and r.status == 200 and files_in_zip(r) == 3,
+              f"HTTP {r.status}, {files_in_zip(r)} file(s)")
+        link = new_token(tab, "volview-viewer-publication", study, orthanc_study)["Url"]
+        shares = link.startswith(URL + "/share/?token=")
+        check(f"{group}: {'may' if group == 'doctor' else 'may not'} share", shares == (group == "doctor"),
+              link.split("token=")[0])
+        kept = [path for path in ("/auth/tokens", "/api/admin/users", "/tools/metrics-prometheus") if reads(tab, path)]
+        check(f"{group}: nothing of what administrators keep", not kept, " ".join(kept))
+        account.close()
 
     print("-- Orthanc Explorer 2 and shares (en, from the panel choice)")
     page.goto(URL + "/ui/app/")
@@ -297,6 +398,12 @@ with sync_playwright() as p:
     r = guest.request.get(f"{URL}/dicom-web/studies?limit=10&token={link.split('token=')[-1]}",
                           headers={"Accept": "application/dicom+json"})
     check("the share link does not list the studies", r.status == 403, f"HTTP {r.status}")
+    link = new_token(page, "volview-viewer-publication", study, orthanc_study)["Url"]
+    loaded = volview_loads(guest.new_page(), link)
+    check("a VolView share link opens the study without an account", loaded == "200 /share/archive", loaded)
+    r = guest.request.get(f"{URL}/share/archive?token={link.split('token=')[-1]}")
+    check("it holds the images only", r.status == 200 and files_in_zip(r) == 1,
+          f"HTTP {r.status}, {files_in_zip(r)} file(s)")
     guest.close()
 
     check("no JavaScript or console error", not errors, " | ".join(errors[:4]))

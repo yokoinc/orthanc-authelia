@@ -185,7 +185,11 @@ window.config = {
   // Wait for OHIF to load
   if (typeof window !== 'undefined') {
     const urlParams = new URLSearchParams(window.location.search);
-    const token = urlParams.get('token');
+    // The token of a share only: auth-service adds _cb to those addresses.
+    // Explorer 2 puts one too, for someone signed in, and it lasts 200 seconds:
+    // added to every request, it had whatever was asked for later refused,
+    // session or not (found on 2026-12-31). The session is enough for them.
+    const token = urlParams.has('_cb') ? urlParams.get('token') : null;
     
     if (token) {
       // Override XMLHttpRequest to add token to all requests

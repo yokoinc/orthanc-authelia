@@ -7,6 +7,7 @@ import secrets
 import uuid
 import time
 import datetime
+import http.client
 import json
 import redis
 import os
@@ -57,6 +58,9 @@ DEFAULT_TOKEN_MAX_USES = int(os.getenv("DEFAULT_TOKEN_MAX_USES", "50"))
 # without rushing, short enough that an exhausted link does not serve all day.
 SURSIS_DERNIERE_OUVERTURE = int(os.getenv("SURSIS_DERNIERE_OUVERTURE", "7200"))
 DEFAULT_TOKEN_VALIDITY_SECONDS = int(os.getenv("DEFAULT_TOKEN_VALIDITY_SECONDS", str(7 * 24 * 3600)))  # 7 days
+# Longest life of a token given to an account that may open a study but not share
+# it (see create_token). Explorer 2 asks for 200 seconds.
+INSTANT_LINK_MAX_SECONDS = 3600
 CACHE_VALIDITY_USER_SESSION = int(os.getenv("CACHE_VALIDITY_USER_SESSION", "300"))  # 5 minutes  
 CACHE_VALIDITY_SHARE_TOKEN = int(os.getenv("CACHE_VALIDITY_SHARE_TOKEN", "60"))    # 1 minute
 
@@ -121,7 +125,7 @@ def _orthanc_get(path):
         return None
 
 
-def _orthanc_post(path, body):
+def _orthanc_post(path, body, timeout=ORTHANC_API_TIMEOUT):
     """POST helper for Orthanc REST API."""
     url = f"{ORTHANC_API_URL}{path}"
     try:
@@ -131,7 +135,7 @@ def _orthanc_post(path, body):
             headers={"Content-Type": "application/json",
                      GROUP_HEADER: ORTHANC_INTERNAL_TOKEN},  # cf. _orthanc_get
         )
-        with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError) as err:
         logger.debug(f"Orthanc POST {path} failed: {err}")
@@ -1032,10 +1036,17 @@ async def create_token(token_type: str, request: Request):
     # direct call was still accepted, and a "view only" account could therefore
     # issue a public share link to a study.
     #
+    # An "-instant-link" token is not a share. Explorer 2 asks for one each time
+    # someone opens a viewer or downloads a study, and does nothing without it:
+    # refusing it left external accounts, which may view and download, with
+    # neither VolView nor the ZIP (found on 2026-12-31).
+    #
     # Exact comparison on the comma-separated list, never by substring:
     # "nondoctor" must not pass for a doctor.
     groupes = {g.strip() for g in remote_groups.split(",") if g.strip()}
-    if not ({ADMIN_GROUP, "doctor"} & groupes):
+    peut_partager = bool({ADMIN_GROUP, "doctor"} & groupes)
+    peut_ouvrir = peut_partager or bool(USER_ROLES.keys() & groupes)
+    if not (peut_ouvrir if token_type.endswith("-instant-link") else peut_partager):
         logger.warning(
             "Share refused: %s (groups: %s) is not allowed to share",
             remote_user, remote_groups,
@@ -1084,6 +1095,12 @@ async def create_token(token_type: str, request: Request):
                 400, _msg("expiration_unreadable", value=repr(date_expiration), error=err)
             ) from err
     
+    # Whoever holds a token can use it without an account. One given to an
+    # account that may not share lasts the time of an opening, whatever duration
+    # was asked for: 0 would mean a year.
+    if not peut_partager:
+        validity_duration = min(validity_duration, INSTANT_LINK_MAX_SECONDS)
+
     # Generate unique token
     token = str(uuid.uuid4())
     
@@ -1388,103 +1405,71 @@ def _volview_url(base_url: str, token: str, cache_bust: int) -> str:
             f"&urls=[{archive}]&_cb={cache_bust}")
 
 
-def _serie_du_jeton(donnees: dict):
-    """(SeriesInstanceUID, level) of the single resource a token covers."""
-    ressources = donnees.get("resources", [])
-    if len(ressources) != 1:
-        return None, None
-    r = ressources[0]
-    niveau = (r.get("Level") or r.get("level") or "study").lower()
-    if niveau != "series":
-        return None, niveau
-    return (r.get("DicomUid") or r.get("dicom-uid") or "").strip() or None, niveau
+# Level written in a token -> type /tools/lookup answers with.
+_TYPES_PARTAGES = {"study": "Study", "series": "Series"}
+
+
+def _series_du_partage(donnees: dict) -> list:
+    """Orthanc series a share token covers, each once.
+
+    Explorer 2 shares whole studies, one or several at a time. Raises when Orthanc
+    does not answer: a share with a study missing must not pass for complete.
+    """
+    series = []
+    for r in donnees.get("resources", []):
+        uid = (r.get("DicomUid") or r.get("dicom-uid") or "").strip()
+        niveau = (r.get("Level") or r.get("level") or "study").lower()
+        if not uid or niveau not in _TYPES_PARTAGES:
+            continue
+        trouves = _orthanc_post("/tools/lookup", uid, ORTHANC_API_TIMEOUT * 10)
+        if trouves is None:
+            raise OSError("no answer to /tools/lookup")
+        for trouve in trouves:
+            if trouve.get("Type") != _TYPES_PARTAGES[niveau]:
+                continue
+            if niveau == "series":
+                series.append(trouve["ID"])
+            else:
+                etude = _orthanc_json_au_nom_de(f"/studies/{trouve['ID']}", ORTHANC_INTERNAL_TOKEN)
+                series += etude.get("Series", [])
+    return list(dict.fromkeys(series))
 
 
 @app.get("/share/archive")
 def share_archive(request: Request):
-    """Zip of the one study a share token covers, for VolView.
+    """Zip of the images a share token covers, for VolView.
 
     Public like /share/: the token is the authorisation. Scope is fixed by the
-    token itself -- the study is looked up from its StudyInstanceUID and nothing
-    else can be requested. Usage is NOT counted: VolView may fetch this once per
-    opening, and the count already happened on /share/.
+    token itself -- its studies are looked up from their StudyInstanceUID and
+    nothing else can be requested. Usage is NOT counted: VolView may fetch this
+    once per opening, and the count already happened on /share/.
+
+    Only a series used to be served, on the ground that a study mixes series
+    VolView cannot show together. It lists them and shows the one you pick; and
+    since Explorer 2 only shares studies, every VolView link it created opened
+    an empty viewer (found on 2026-12-31).
     """
     token = normalize_bearer_token(request.query_params.get("token", "") or "")
     donnees = get_token(token) if token else None
     if not donnees or time.time() >= donnees.get("expires_at", 0):
         return Response(status_code=403)
 
-    # One series per VolView share: the token must name a series. A study-level
-    # share does not say which series to open, and a whole study mixes geometries
-    # that VolView cannot show together -- so it is refused, not guessed.
-    serie_uid, niveau = _serie_du_jeton(donnees)
-    if not serie_uid:
-        return Response(status_code=404)
-
-    found = _orthanc_post("/tools/lookup", serie_uid)
-    serie_id = None
-    if isinstance(found, list):
-        for entry in found:
-            if entry.get("Type") == "Series":
-                serie_id = entry.get("ID")
-                break
-    if not serie_id:
-        return Response(status_code=404)
-
-    # Only the series that carry pixels. An SR, KO or PR series has none, and
-    # VolView answers "could not read the input DICOM file" for each of its
-    # objects, which then breaks the viewer. Filtered by series modality, which
-    # is one request per series instead of one per instance.
     try:
-        fichier = _archive_serie(serie_id)
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, zipfile.BadZipFile) as err:
-        logger.warning("Share archive failed: %s", err)
+        series = _series_du_partage(donnees)
+    except (OSError, ValueError) as err:
+        logger.warning("VolView archive of a share failed: %s", err)
         return Response(status_code=502)
-    if fichier is None:
-        return Response(status_code=404)
-
-    def chunks():
-        try:
-            while True:
-                block = fichier.read(1024 * 1024)
-                if not block:
-                    break
-                yield block
-        finally:
-            fichier.close()
-
-    return StreamingResponse(
-        chunks(),
-        media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="archive.zip"',
-                 "Cache-Control": "no-store"},
-    )
+    return _archive_images(series, ORTHANC_INTERNAL_TOKEN)
 
 
-def _archive_serie(serie_orthanc_id: str):
-    """ZIP of one series, from Orthanc's own series archive.
-
-    None when the series is not an imaging series (no pixels to show). The
-    caller reads and closes the returned file.
-    """
-    serie = _orthanc_get(f"/series/{serie_orthanc_id}") or {}
-    modalite = (serie.get("MainDicomTags", {}).get("Modality") or "").upper()
-    if not serie or modalite in _SERIES_SANS_IMAGE:
-        return None
-
-    sortie = tempfile.TemporaryFile()
-    req = urllib.request.Request(
-        f"{ORTHANC_API_URL}/series/{serie_orthanc_id}/archive",
-        headers={GROUP_HEADER: ORTHANC_INTERNAL_TOKEN},
-    )
-    with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT * 100) as rep:
-        shutil.copyfileobj(rep, sortie)
-    sortie.seek(0)
-    return sortie
-
-
-# Modalities whose objects carry no image: VolView cannot read them.
+# Modalities whose objects carry no image: nothing VolView could show.
 _SERIES_SANS_IMAGE = {"SR", "KO", "PR", "RTSTRUCT", "RTPLAN", "RTDOSE"}
+
+# The other objects without an image, by SOP class: waveforms (ECG), presentation
+# states, reports, encapsulated documents (PDF), raw data, registrations,
+# fiducials, surfaces, value maps. Segmentations (66.4, 66.7) are images.
+_CLASSE_SANS_IMAGE = re.compile(
+    r"1\.2\.840\.10008\.5\.1\.4\.1\.1\.(?:(?:9|11|88|104)\..+|66(?:\.[12356])?|67)")
 
 
 # Groupes ayant un profil Orthanc. Le plugin reçoit le NOM du groupe dans
@@ -1503,10 +1488,14 @@ def _groupe_de_la_requete(request: Request):
 
 
 def _orthanc_json_au_nom_de(path: str, groupe: str):
-    """GET Orthanc avec le profil du groupe de l'utilisateur, JSON décodé."""
+    """GET Orthanc avec le profil du groupe de l'utilisateur, JSON décodé.
+
+    Ten times the usual delay: it only serves archives, that take minutes, and
+    giving up on one of these answers loses the whole archive.
+    """
     req = urllib.request.Request(f"{ORTHANC_API_URL}{path}")
     req.add_header(GROUP_HEADER, groupe)
-    with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT) as resp:
+    with urllib.request.urlopen(req, timeout=ORTHANC_API_TIMEOUT * 10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -1518,58 +1507,69 @@ def _archive_serie_au_nom_de(serie_id: str, groupe: str, destination):
         shutil.copyfileobj(resp, destination)
 
 
-@app.get("/api/images/studies/{study_id}/archive")
-def images_archive_etude(study_id: str, request: Request):
-    """Zip d'une étude réduit aux séries image, pour le lien VolView connecté.
-
-    Orthanc renvoie toute l'étude, SR compris, et VolView n'en lit aucun. Ici,
-    chaque lecture se fait avec le profil du groupe de l'utilisateur : Orthanc
-    applique donc ses propres droits, et une étude ou une série refusée à
-    l'utilisateur n'entre jamais dans le zip.
-    """
-    groupe = _groupe_de_la_requete(request)
-    if groupe is None:
-        return Response(status_code=403)
-
+def _est_une_image(instance_id: str, groupe: str) -> bool:
     try:
-        etude = _orthanc_json_au_nom_de(f"/studies/{study_id}", groupe)
-    except urllib.error.HTTPError as err:
-        return Response(status_code=err.code if err.code in (403, 404) else 502)
-    except (urllib.error.URLError, OSError, ValueError) as err:
-        logger.warning("Etude %s: lecture Orthanc impossible: %s", study_id, err)
-        return Response(status_code=502)
+        infos = _orthanc_json_au_nom_de(f"/instances/{instance_id}/metadata?expand", groupe)
+    except (OSError, ValueError):
+        return True  # unknown: kept, VolView says what it skips
+    return not _CLASSE_SANS_IMAGE.fullmatch(infos.get("SopClassUid", ""))
 
+
+def _porte_des_images(serie: dict, groupe: str) -> bool:
+    """Is there anything to show in this series?
+
+    The modality does not always tell: a PDF comes as DOC or OT, and so does a
+    scanned page, which is an image. Its objects do, and the first one is nearly
+    always enough.
+    """
+    modalite = (serie.get("MainDicomTags", {}).get("Modality") or "").upper()
+    if modalite in _SERIES_SANS_IMAGE:
+        return False
+    return any(_est_une_image(i, groupe) for i in serie.get("Instances", []))
+
+
+def _archive_images(series: list, groupe: str) -> Response:
+    """Zip of the image series among these, read with the rights of `groupe`.
+
+    One request per series rather than Orthanc's archive of the study, which
+    holds everything: reports, PDFs and ECGs included, that VolView cannot show.
+
+    All of them or an error: an exam with an image missing looks complete.
+    """
     sortie = tempfile.TemporaryFile()
     membres = 0
-    # DEFLATE niveau 1 : mesuré sur deux exemples d'IRM publics, presque le même
-    # gain que le niveau 6 (60 % contre 61 %, 35 % contre 37 %), et 3 à 6 fois
-    # plus rapide à compresser, ce qui compte sur le processeur du NAS.
-    with zipfile.ZipFile(sortie, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zip_sortie:
-        for serie_id in etude.get("Series", []):
-            try:
-                serie = _orthanc_json_au_nom_de(f"/series/{serie_id}", groupe)
-            except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
-                continue  # série non lisible pour cet utilisateur
-            modalite = (serie.get("MainDicomTags", {}).get("Modality") or "").upper()
-            if modalite in _SERIES_SANS_IMAGE:
-                continue
-
-            tampon = tempfile.TemporaryFile()
-            try:
-                _archive_serie_au_nom_de(serie_id, groupe, tampon)
-            except (urllib.error.HTTPError, urllib.error.URLError, OSError):
-                tampon.close()
-                continue
-            tampon.seek(0)
-            with zipfile.ZipFile(tampon) as zip_serie:
-                for info in zip_serie.infolist():
-                    if info.is_dir():
+    try:
+        # DEFLATE niveau 1 : mesuré sur deux exemples d'IRM publics, presque le même
+        # gain que le niveau 6 (60 % contre 61 %, 35 % contre 37 %), et 3 à 6 fois
+        # plus rapide à compresser, ce qui compte sur le processeur du NAS.
+        with zipfile.ZipFile(sortie, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zip_sortie:
+            for serie_id in series:
+                with tempfile.TemporaryFile() as tampon:
+                    try:
+                        serie = _orthanc_json_au_nom_de(f"/series/{serie_id}", groupe)
+                        if not _porte_des_images(serie, groupe):
+                            continue
+                        _archive_serie_au_nom_de(serie_id, groupe, tampon)
+                    except urllib.error.HTTPError as err:
+                        if err.code != 404:  # deleted since the study was read
+                            raise
+                        logger.warning("Series left out of a VolView archive: %s", err)
                         continue
-                    with zip_serie.open(info) as source, \
-                            zip_sortie.open(f"{serie_id}/{info.filename}", "w") as cible:
-                        shutil.copyfileobj(source, cible)
-                    membres += 1
-            tampon.close()
+                    tampon.seek(0)
+                    with zipfile.ZipFile(tampon) as zip_serie:
+                        fichiers = [info for info in zip_serie.infolist() if not info.is_dir()]
+                        # A file Orthanc cannot read is left out: only its logs say so.
+                        if len(fichiers) < len(serie["Instances"]):
+                            raise OSError(f"series {serie_id}: {len(fichiers)} files, {len(serie['Instances'])} expected")
+                        for info in fichiers:
+                            with zip_serie.open(info) as source, \
+                                    zip_sortie.open(f"{serie_id}/{info.filename}", "w") as cible:
+                                shutil.copyfileobj(source, cible)
+                            membres += 1
+    except (OSError, ValueError, http.client.HTTPException, zipfile.BadZipFile) as err:
+        sortie.close()
+        logger.warning("VolView archive failed: %s", err)
+        return Response(status_code=502)
 
     if membres == 0:
         sortie.close()
@@ -1593,6 +1593,29 @@ def images_archive_etude(study_id: str, request: Request):
         headers={"Content-Disposition": 'attachment; filename="archive.zip"',
                  "Cache-Control": "no-store"},
     )
+
+
+@app.get("/api/images/studies/{study_id}/archive")
+def images_archive_etude(study_id: str, request: Request):
+    """Zip d'une étude réduit aux séries image, pour le lien VolView connecté.
+
+    Chaque lecture se fait avec le profil du groupe de l'utilisateur : Orthanc
+    applique donc ses propres droits, et une étude ou une série refusée à
+    l'utilisateur n'entre jamais dans le zip.
+    """
+    groupe = _groupe_de_la_requete(request)
+    if groupe is None:
+        return Response(status_code=403)
+
+    try:
+        etude = _orthanc_json_au_nom_de(f"/studies/{study_id}", groupe)
+    except urllib.error.HTTPError as err:
+        return Response(status_code=err.code if err.code in (403, 404) else 502)
+    except (OSError, ValueError) as err:
+        logger.warning("Etude %s: lecture Orthanc impossible: %s", study_id, err)
+        return Response(status_code=502)
+
+    return _archive_images(etude.get("Series", []), groupe)
 
 
 @app.get("/share/")
@@ -1635,10 +1658,7 @@ async def share_redirect(request: Request):
     
     # Determine viewer URL based on token type
     token_type = token_data.get("token_type", "")
-    if token_type == "stone-viewer-publication":
-        # Stone Web Viewer
-        viewer_url = f"{base_url}/stone-webviewer/index.html?study={study_uid_encoded}&token={token}&_cb={cache_bust}"
-    elif token_type == "volview-viewer-publication":
+    if token_type == "volview-viewer-publication":
         # VolView 3D Viewer entry HTML is served at /volview/index.html
         # (same pattern as Stone Web Viewer's /stone-webviewer/index.html).
         # Probe results with a valid token in the URL:
@@ -1657,7 +1677,10 @@ async def share_redirect(request: Request):
         # the study this token covers (see share_archive).
         viewer_url = _volview_url(base_url, token, cache_bust)
     else:
-        # Default to OHIF for ohif-viewer-publication and unknown types
+        # OHIF for all the others, stone-viewer-publication included: Explorer
+        # 2 creates that type when orthanc.json has no ShareType, and Stone
+        # opens nothing without an account. It keeps the token out of the
+        # addresses it asks for, where nginx looks for it (found on 2026-12-31).
         viewer_url = f"{base_url}/ohif/viewer?StudyInstanceUIDs={study_uid_encoded}&token={token}&_cb={cache_bust}"
     
     # Use redirect template with translations
@@ -1828,7 +1851,7 @@ def health_check():
     return JSONResponse(content={
         "status": "healthy",
         "service": "auth-service",
-        "version": "1.0.0"
+        "version": IMAGE_VERSION
     })
 
 if __name__ == "__main__":

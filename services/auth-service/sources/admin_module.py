@@ -2654,8 +2654,8 @@ async def admin_network(
 ):
     """Change the public URL, in .env and in Authelia's configuration.
 
-    The domain appears once in .env and eleven times in configuration.yml --
-    every access_control rule plus the session cookie block. Changing it by
+    The domain appears in .env and all over configuration.yml -- every
+    access_control rule plus the session cookie block. Changing it by
     hand means getting all of them right; missing one leaves Authelia
     answering 401 on everything, login page included, with nothing in the
     interface able to repair it.
