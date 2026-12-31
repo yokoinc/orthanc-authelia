@@ -71,9 +71,9 @@ The token sharing system allows authenticated users (admin/doctor) to create sec
 
 ### Method 3: Via API (for integration)
 ```bash
-curl -X POST "http://your-domain/auth/tokens/ohif-viewer-publication" \
+curl -X PUT "https://your-domain/auth/tokens/ohif-viewer-publication" \
   -H "Content-Type: application/json" \
-  -H "Authorization: Basic $(echo -n 'username:password' | base64)" \
+  -H "Proxy-Authorization: Basic $(echo -n 'username:password' | base64)" \
   -d '{
     "Resources": [
       {
@@ -125,12 +125,7 @@ curl -X POST "http://your-domain/auth/tokens/ohif-viewer-publication" \
 - **Series navigation**
 - **Study information display**
 
-#### Stone Web Viewer (Secondary)
-- **High-performance rendering**
-- **Advanced visualization**
-- **Optimized for large datasets**
-- **Cross-sectional views**
-- **Specialized medical algorithms**
+Stone Web Viewer needs an account: a share made for it opens in OHIF.
 
 #### VolView (Volumetric)
 - **3D volume rendering**
@@ -138,8 +133,9 @@ curl -X POST "http://your-domain/auth/tokens/ohif-viewer-publication" \
 - **Volumetric analysis tools**
 - **CT/MRI optimization**
 - **Advanced visualization techniques**
+- **Images only**: the study's reports, PDF documents and ECGs are left out
 
-All viewers support token-based access with the same security controls and limitations.
+OHIF and VolView open without an account, with the same security controls and limitations.
 
 ### Limitations for Token Users
 - **Read-only access**: Cannot modify or upload

@@ -41,10 +41,9 @@ sudo netstat -tulpn | grep 30443
 
 # Option 1: Stop the conflicting service
 sudo systemctl stop <service-name>
-
-# Option 2: Change ports in docker-compose.yml
-# Edit the nginx service ports section
 ```
+
+Option 2: give the PACS another port: see [Ports](CONFIGURATION.md#ports).
 
 ### Container immediately exits after starting
 
@@ -100,15 +99,12 @@ docker-compose restart authelia redis
 
 **Possible causes**:
 
-1. **Domain mismatch**:
-```yaml
-# In services/authelia/config/configuration.yml
-session:
-  domain: pacs.yourdomain.com  # Must match your actual domain
-```
+1. **Domain mismatch**: people must type the address in `PUBLIC_URL`. To change
+   it: [Changing the domain](EXPLOITATION.md#changing-the-domain).
 
 2. **Cookie issues with IP addresses**:
-- If using IP address instead of domain, set `domain: 192.168.1.100` (your IP)
+- An IP address instead of a domain is set the same way, in the panel:
+  `https://192.168.1.100:30443`
 - Browsers may block cookies on localhost
 
 3. **Redis connection issues**:
@@ -273,7 +269,8 @@ grep -A5 '"DICOMweb"' services/orthanc/config/orthanc.json
 
 4. **Test DICOMweb endpoint**:
 ```bash
-curl -I http://localhost:30080/dicom-web/studies
+# Each route, /dicom-web/ included, next to the answer expected from it
+sh scripts/apply.sh --check
 ```
 
 5. **Verify OHIF configuration**:
@@ -308,7 +305,7 @@ grep -i "StoneWebViewer" services/orthanc/config/orthanc.json
 
 1. **Check firewall**:
 ```bash
-# Allow ports 30080 and 30443
+# HTTP_PORT and HTTPS_PORT in .env
 sudo ufw allow 30080/tcp
 sudo ufw allow 30443/tcp
 ```

@@ -84,10 +84,10 @@ GET /share/?token=xyz                 # Token-based study access
 ### Doctor Role
 - Medical data access
 - Study viewing, download and upload
-- No token creation
+- Shares studies by link; the list of all shares stays with administrators
 
 ### External Role
-- Views and downloads every study, changes nothing
+- Views and downloads every study, changes nothing, shares nothing
 - To show someone a single study, use a share link rather than an account
 
 ### Token Access
@@ -117,7 +117,7 @@ DEFAULT_TOKEN_VALIDITY_SECONDS=604800 # 7 days
 ### Health Check
 ```bash
 GET /health
-# Service status and Redis connectivity
+# Service status and version
 ```
 
 ### Logging

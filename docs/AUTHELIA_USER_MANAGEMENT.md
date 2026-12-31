@@ -44,6 +44,7 @@ The LibOrthancAuthorization plugin requires these exact role names to function:
 **Orthanc Operations**:
 - View all patient data
 - Upload new studies
+- Share studies by link
 - Edit study labels
 - Generate reports
 - **Restrictions**: Cannot delete system data or modify system settings
@@ -53,7 +54,7 @@ The LibOrthancAuthorization plugin requires these exact role names to function:
 **Plugin Role Mapping**: `external-role`
 **Orthanc Operations**:
 - View and download every study (to show someone a single one, use a share link)
-- **Restrictions**: Cannot upload, delete, or modify any data
+- **Restrictions**: Cannot upload, share, delete, or modify any data
 
 ## How the Permission System Works
 

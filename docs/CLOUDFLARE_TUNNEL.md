@@ -61,8 +61,9 @@ CLOUDFLARE_TUNNEL_TOKEN=eyJ...
 COMPOSE_PROFILES=tunnel
 ```
 
-then `docker compose up -d`, and set the public address in the admin panel,
-**Network** tab. The panel updates the twelve places the domain lives in.
+then `sh scripts/apply.sh`, and set the public address in the admin panel,
+**Session** tab, *Public address*. The panel updates every place the domain
+lives in. Run `sh scripts/apply.sh` once more to put it into service.
 
 `COMPOSE_PROFILES=tunnel` is what starts the `orthanc-cloudflared` container.
 Without it, the service is ignored.

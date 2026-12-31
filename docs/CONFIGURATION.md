@@ -29,7 +29,7 @@ Complete reference for all configuration variables and files in ORTHANC-AUTHELIA
 
 | Variable | Description | Default | Notes |
 |----------|-------------|---------|-------|
-| `SSL_MODE` | SSL certificate mode | `selfsigned` | Options: `selfsigned`, `disabled`, `custom` |
+| `SSL_MODE` | SSL certificate mode | `selfsigned` | `selfsigned` or `custom`: see [SSL Setup](SSL_SETUP.md) |
 | `TZ` | Timezone | `UTC` | See [TZ database](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) |
 | `LANGUAGE` | Interface language | `en` | Options: `en`, `fr` |
 | `LOG_LEVEL` | Logging verbosity | `INFO` | Options: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
@@ -64,16 +64,54 @@ orthanc:
 
 ⚠️ **Critical**: These credentials must also be configured in `services/orthanc/config/orthanc.json`.
 
-### Port Mappings
+### Ports
 
-```yaml
-nginx:
-  ports:
-    - "30080:80"    # HTTP port (always available)
-    - "30443:443"   # HTTPS port (when SSL_MODE is selfsigned or custom)
-```
+The ports this machine publishes are in `.env`; `docker-compose.yml` reads them
+there. If the `ports:` lines of `nginx` in yours hold plain numbers
+(`"30443:443"`, installations older than 19 September 2026), first copy those two
+lines from `docker-compose.yml.example`.
 
-Change these if ports are already in use on your system.
+| Variable | Default | Serves |
+|---|---|---|
+| `HTTPS_PORT` | `30443` | The PACS |
+| `HTTP_PORT` | `30080` | A redirect to `https://`, port 443 |
+
+`bootstrap.sh` asks for the first one. How to change it afterwards depends on the
+address people will type:
+
+- **It has a port** (`https://pacs.example.org:30005`): write it in the admin
+  panel, **Session** tab, *Public address*, then run `sh scripts/apply.sh`. The
+  panel sets `HTTPS_PORT`, and tells Authelia where the sign-in page now is.
+- **It has none, and this machine answers it itself**, on 443: write the address
+  without a port in the panel, same place, then set `HTTPS_PORT=443` in `.env` and
+  run `sh scripts/apply.sh`.
+- **It has none, and a reverse proxy or a Cloudflare tunnel answers it**: the
+  address stays as it is. Change `HTTPS_PORT` in `.env`, run
+  `sh scripts/apply.sh nginx`, then give the new port to the reverse proxy.
+  Nothing to do for a tunnel started by this stack: it does not use that port.
+
+If the port is taken and nginx cannot start, the panel is out of reach. Change
+`HTTPS_PORT` in `.env` first, run `sh scripts/apply.sh nginx`, sign in at
+`https://<your name>:<new port>/auth/`, then open `/auth/admin` on that same port
+to change the address. On a first installation there is no account yet: open
+`/auth/setup` instead, which ends on `/auth/admin`.
+
+### Behind a reverse proxy
+
+People type the address of the proxy, without a port: that is what `PUBLIC_URL`
+must hold (`https://pacs.example.org`), even though the proxy calls this machine
+on `HTTPS_PORT`. With the port left in it, the sign-in page and every share link
+send people to a port they cannot reach. `bootstrap.sh` asks; on an existing
+installation, write the address without its port in the admin panel, **Session**
+tab, *Public address*, then run `sh scripts/apply.sh`.
+
+A proxy that answers on another port than 443: keep that port in the address. The
+panel writes it in `HTTPS_PORT` too, so put the port the proxy calls back in
+`.env` before running `apply.sh`.
+
+On the proxy: send requests to `https://<this machine>:30443` without checking
+the certificate (self-signed), pass the `Host` header on as received, accept
+large uploads, and wait 15 minutes for an answer.
 
 ## Orthanc Configuration
 
@@ -124,7 +162,9 @@ Set this to match your domain:
 
 ## Authelia Configuration
 
-File: `services/authelia/config/configuration.yml`
+File: `services/authelia/config/configuration.yml`. `bootstrap.sh` writes it from
+`authelia-configuration.yml.example`, which holds the complete set of rules and
+the reason for each: what follows only shows their shape.
 
 ### Domain Configuration
 
@@ -146,7 +186,7 @@ access_control:
 
   rules:
     # NOTE. This example used to prescribe `two_factor`, which the installation
-    # applies nowhere: the four real rules are `one_factor`, and no TOTP or
+    # applies nowhere: its rules are `one_factor`, and no TOTP or
     # WebAuthn credential is registered. Documentation promising a second
     # factor that does not exist is worse than none -- it makes you believe
     # something is protected when it is not. Aligned with reality on 2026-08-27.
@@ -240,7 +280,7 @@ Use this checklist when deploying:
 
 ### 3. Wrong domain in Authelia
 - **Symptom**: Session cookies not working, constant re-login
-- **Fix**: Update `session.domain` in `configuration.yml` to match your actual domain
+- **Fix**: Change the address in the admin panel, *Session* tab, *Public address*, then run `sh scripts/apply.sh`. If `.env` was edited by hand, first put the previous `PUBLIC_URL` and `DOMAIN` back, run `sh scripts/apply.sh`, and sign in at the previous address: see [Changing the domain](EXPLOITATION.md#changing-the-domain)
 
 ### 4. Weak or missing secrets
 - **Symptom**: Authelia fails to start, security warnings

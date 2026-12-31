@@ -19,11 +19,11 @@ Concretely, once the stack is up:
 |---|---|
 | Create, rename, disable or delete a user | Admin panel, *Users* tab |
 | Change someone's password | Admin panel, *Users* tab |
-| Change an Orthanc setting | Admin panel, *Orthanc* tab |
-| Declare a DICOM modality | Admin panel, *Modalities* tab |
+| Change an Orthanc setting | Admin panel, *Orthanc configuration* tab |
+| Declare a DICOM modality | Admin panel, *Devices* tab |
 | Change the public address | Admin panel, *Session* tab |
 | Take or restore a configuration backup | Admin panel, *Backups* tab |
-| See who did what | Admin panel, *Audit* tab |
+| See who did what | Admin panel, *Audit log* tab |
 | Check that everything is alive | Admin panel, *Health* tab |
 
 Authelia reloads its user database from disk within a second (`watch: true`),
@@ -42,7 +42,7 @@ is unreachable — see [Rescue paths](#rescue-paths).
 | Docker socket proxy | `tecnativa/docker-socket-proxy` | `0.1.2` |
 | OHIF Viewer | `ghcr.io/yokoinc/orthanc-ohif` | `3.13.4-2` |
 | Nginx | `ghcr.io/yokoinc/orthanc-nginx` | `1.1.4` |
-| Auth-Service | `ghcr.io/yokoinc/orthanc-auth-service` | `1.2.10` |
+| Auth-Service | `ghcr.io/yokoinc/orthanc-auth-service` | `1.2.11` |
 
 These are the versions pinned in `docker-compose.yml.example`. Keep this table
 and that file in sync when bumping an image.
@@ -114,7 +114,8 @@ cd orthanc-authelia
 ./bootstrap.sh
 ```
 
-`bootstrap.sh` asks three questions:
+`bootstrap.sh` asks three questions, four for a PACS on the Internet without
+Cloudflare:
 
 1. **the domain name** this PACS answers on — press Enter for `pacs.localhost`,
    local and, unlike plain `localhost`, carrying the dot Authelia requires of a
@@ -124,7 +125,10 @@ cd orthanc-authelia
    with a real certificate and no port open on the router (see
    [Cloudflare Tunnel](docs/CLOUDFLARE_TUNNEL.md)); press Enter to skip;
 3. **the HTTPS port** of this machine, asked only without a tunnel — Enter for
-   `30443`.
+   `30443`;
+4. **a reverse proxy** in front of this machine (Synology, Nginx Proxy Manager,
+   Traefik…), asked only for a name of your own on another port than 443 — `y`
+   leaves the port out of the address, as people type it.
 
 It then generates every secret
 (PostgreSQL included), writes `.env`, `docker-compose.yml` and the Authelia and
@@ -147,8 +151,10 @@ self-signed at this point, so accept the browser warning.
 The wizard closes itself permanently once an administrator exists — it cannot
 be used to create a second one.
 
-That is the whole installation. Review `.env` afterwards if you need to change
-the domain, language or timezone.
+That is the whole installation. The time zone is `TZ` in `.env`. The domain is
+changed in the admin panel, *Session* tab, never in `.env` alone: Authelia's
+configuration holds it too. For the language, see
+[Interface language](#interface-language).
 
 ### Starting over
 
@@ -217,7 +223,7 @@ Check it before opening a pull request:
 
 ```bash
 docker run --rm --entrypoint sh -v "$PWD:/repo" -w /repo/services/auth-service/sources \
-  ghcr.io/yokoinc/orthanc-auth-service:1.2.10 \
+  ghcr.io/yokoinc/orthanc-auth-service:1.2.11 \
   -c 'pip install -q -r requirements-dev.txt && python -m pytest tests/test_i18n.py -q'
 ```
 
@@ -225,7 +231,7 @@ docker run --rm --entrypoint sh -v "$PWD:/repo" -w /repo/services/auth-service/s
 
 Assigned per user in the panel. One group per account.
 
-| Group | Can view | Can upload | Can share | Admin panel |
+| Group | Can view and download | Can upload | Can share | Admin panel |
 |---|---|---|---|---|
 | `admin` | yes | yes | yes | yes |
 | `doctor` | yes | yes | yes | no |
@@ -237,13 +243,13 @@ study, send them a share link rather than create an account.
 `admin` additionally reaches the token manager and the setup surfaces; those
 routes are denied to everyone else by Authelia itself, not merely hidden.
 The Prometheus metrics endpoint (`/tools/metrics-prometheus`) is reserved to
-`admin` the same way: the rule lives in Authelia's `access_control`, so a
-signed-in `doctor` or `external` gets a 403 and an anonymous visitor is sent
-to the sign-in page.
+`admin` as well, by Authelia and again by nginx: a signed-in `doctor` or
+`external` is refused, an anonymous visitor is sent to the sign-in page.
 
 ## Access points
 
-Default ports `30080` (HTTP) and `30443` (HTTPS).
+Default ports `30080` (HTTP) and `30443` (HTTPS): to change them, see
+*Ports* in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 | Address | What |
 |---|---|
@@ -357,6 +363,22 @@ are in a group that is not called exactly `admin`, first set `ADMIN_GROUP` to
 its name on auth-service; the two other groups must be called exactly `doctor`
 and `external`.
 
+1.2.11 needs both halves as well. Two things are yours to add, once, because
+they live in files git never touches:
+
+- **Rules for doctors and external accounts.** If they cannot open VolView,
+  download a study or, for doctors, share one, Authelia refuses what Explorer 2
+  asks for. In `services/authelia/config/configuration.yml` (root owns it: use
+  `sudo`), copy the two rules on `-instant-link` from
+  `authelia-configuration.yml.example`, with your domain instead of
+  `${AUTHELIA_DOMAIN}`. Put them above the first `deny` or `bypass` rule on
+  `/auth/`: Authelia stops at the first rule that matches. Then
+  `sh scripts/apply.sh`.
+- **The VolView service**, for an installation older than 16 December 2026:
+  copy `volview` from `docker-compose.yml.example` to your `docker-compose.yml`,
+  then `docker compose build volview` and `sh scripts/apply.sh volview`. Until
+  then the PACS runs without VolView.
+
 ## Tests
 
 ```bash
@@ -389,13 +411,13 @@ bash tests/e2e/run.sh
 - **[Operations](docs/EXPLOITATION.md)** — running it: backups, monitoring,
   route audit, cache traps, incidents and what they taught
 - **[Configuration](docs/CONFIGURATION.md)** — complete variable reference
-- **[SSL Setup](docs/SSL_SETUP.md)** — all SSL modes and reverse proxy setup
+- **[SSL Setup](docs/SSL_SETUP.md)** — self-signed or your own certificate
 - **[Database Setup](docs/DATABASE_SETUP.md)** — PostgreSQL configuration
 - **[Troubleshooting](docs/TROUBLESHOOTING.md)** — common issues and solutions
 - **[User Management](docs/AUTHELIA_USER_MANAGEMENT.md)** — groups and permissions
 - **[Token Sharing](docs/TOKEN_SHARING.md)** — external sharing workflow
 - **[Auth-Service](docs/AUTH_SERVICE.md)** — the service's internals
-- **[Nginx](docs/NGINX_CONFIGURATION.md)** — reverse proxy details
+- **[Nginx](docs/NGINX_CONFIGURATION.md)** — which file does what, which address goes where
 - **[Cloudflare Tunnel](docs/CLOUDFLARE_TUNNEL.md)** — exposure without opening a port
 
 ## Troubleshooting
@@ -411,7 +433,7 @@ docker exec orthanc-nginx ls -la /etc/nginx/ssl/   # certificates
 | A user cannot log in | Check the account in the panel's *Users* tab — disabled, or wrong group. Authelia reloads on its own; restarting it changes nothing. |
 | Everyone gets 401 at once | Authelia only reads `configuration.yml` at **startup**. If it was edited, check the container's start time before looking anywhere else. |
 | Orthanc cannot reach PostgreSQL | `POSTGRES_PASSWORD` in `.env` no longer matches the one the volume was created with — it is only read when the volume is first initialised |
-| Port conflict | Change the ports in `docker-compose.yml` |
+| Port conflict | Set another port in `.env`: see *Ports* in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#ports) |
 | SSL warning | Expected with a self-signed certificate |
 
 See the [Troubleshooting Guide](docs/TROUBLESHOOTING.md), and

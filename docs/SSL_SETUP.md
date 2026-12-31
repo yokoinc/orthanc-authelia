@@ -10,7 +10,8 @@ nginx serves the PACS over HTTPS with one of two certificates, chosen by
 
 Behind a [Cloudflare tunnel](CLOUDFLARE_TUNNEL.md), keep `selfsigned`: Cloudflare
 serves its own public certificate to visitors, the self-signed one only protects
-the hop between the tunnel and nginx.
+the hop between the tunnel and nginx. Same behind your own
+[reverse proxy](CONFIGURATION.md#behind-a-reverse-proxy).
 
 ## Using your own certificate
 
